@@ -24,7 +24,8 @@ import {
   RefreshCcw,
   Plus,
   HelpCircle,
-  FolderOpen
+  FolderOpen,
+  Layers
 } from 'lucide-react';
 import { BankTransaction, FinancialRecord } from '../types';
 import { formatCurrency, cn } from '../lib/utils';
@@ -32,18 +33,24 @@ import { motion, AnimatePresence } from 'motion/react';
 import { collection, doc, addDoc, updateDoc, deleteDoc, getDocs, query, where } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { logAction } from '../lib/logs';
+import { MultiLevelAnalysis } from './MultiLevelAnalysis';
 
 interface CashFlowProps {
   bank: BankTransaction[];
   financial: FinancialRecord[];
   dataPath: string;
+  selectedMonths?: string[];
 }
 
 type ViewMode = 'daily' | 'weekly' | 'monthly';
 type TabMode = 'analysis' | 'reconcile';
 type ReconcileSubTab = 'debits' | 'credits' | 'history';
 
-export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], dataPath }) => {
+export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], dataPath, selectedMonths = [] }) => {
+  const filteredFinancialRecords = useMemo(() => {
+    if (!selectedMonths || selectedMonths.length === 0) return financial;
+    return financial.filter(f => !f.mes || selectedMonths.includes(f.mes));
+  }, [financial, selectedMonths]);
   const [searchTerm, setSearchTerm] = useState('');
   const [viewMode, setViewMode] = useState<ViewMode>('daily');
   const [expandedDates, setExpandedDates] = useState<Record<string, boolean>>({});
@@ -830,11 +837,11 @@ export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], dataPa
         </div>
 
         {/* Global Navigation Tabs */}
-        <div className="bg-slate-100 p-1.5 rounded-2xl flex items-center gap-1 self-start lg:self-center shadow-sm">
+        <div className="bg-slate-100 p-1.5 rounded-2xl flex items-center gap-1 self-start lg:self-center shadow-sm flex-wrap">
           <button
             onClick={() => setActiveTab('analysis')}
             className={cn(
-              "px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2",
+              "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2",
               activeTab === 'analysis' 
                 ? "bg-white text-blue-600 shadow-md transform scale-102"
                 : "text-slate-500 hover:text-slate-950"
@@ -844,9 +851,21 @@ export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], dataPa
             <span>Fluxo de Caixa</span>
           </button>
           <button
+            onClick={() => setActiveTab('multilevel' as any)}
+            className={cn(
+              "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2",
+              activeTab === ('multilevel' as any) 
+                ? "bg-white text-blue-600 shadow-md transform scale-102"
+                : "text-slate-500 hover:text-slate-950"
+            )}
+          >
+            <Layers className="w-4 h-4 text-indigo-500" />
+            <span>Análise Multinível (4 Níveis)</span>
+          </button>
+          <button
             onClick={() => setActiveTab('reconcile')}
             className={cn(
-              "px-5 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 relative",
+              "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2 relative",
               activeTab === 'reconcile' 
                 ? "bg-white text-blue-600 shadow-md transform scale-102"
                 : "text-slate-500 hover:text-slate-950"
@@ -862,6 +881,10 @@ export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], dataPa
           </button>
         </div>
       </div>
+
+      {activeTab === ('multilevel' as any) && (
+        <MultiLevelAnalysis financial={filteredFinancialRecords} />
+      )}
 
       {/* Content for TAB 1: VISÃO DE FLUXO DE CAIXA (CHRONOLOGY/TIMELINE) */}
       {activeTab === 'analysis' && (

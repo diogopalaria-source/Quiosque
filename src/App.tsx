@@ -1429,8 +1429,8 @@ export default function App() {
   };
 
   const saveBatch = async (collectionName: string, items: any[]) => {
-    if (!user || !dataPath) return;
-    const userId = user.uid;
+    if (!dataPath) return;
+    const userId = user?.uid || auth.currentUser?.uid || 'anonymous';
     const path = `${dataPath}/${collectionName}`;
 
     try {
@@ -1450,6 +1450,28 @@ export default function App() {
         await batch.commit();
       }
       
+      const setterMap: Record<string, React.Dispatch<React.SetStateAction<any[]>>> = {
+        sales: setSalesData,
+        purchases: setPurchasesData,
+        bankTransactions: setBankData,
+        stock: setStockData,
+        financialRecords: setFinancialData,
+        wasteRecords: setWasteData,
+        staffConsumption: setStaffConsumptionData,
+        staffPayments: setStaffPaymentsData,
+        recipes: setRecipesData,
+      };
+      if (setterMap[collectionName]) {
+        setterMap[collectionName](prev => {
+          const map = new Map(prev.map(p => [generateDeterministicId(p, collectionName), p]));
+          items.forEach(item => {
+            const id = generateDeterministicId(item, collectionName);
+            if (id) map.set(id, { ...item, id });
+          });
+          return Array.from(map.values());
+        });
+      }
+
       const categoryMap: Record<string, string> = {
         sales: 'Faturamento',
         wasteRecords: 'Descarte',
@@ -1752,8 +1774,8 @@ export default function App() {
   }, [alfaResult]);
 
   const clearCollection = async (collName: string, displayName: string) => {
-    if (!user || !dataPath) {
-      console.warn('Limpeza cancelada: usuário ou caminho de dados ausente.', { user: !!user, dataPath });
+    if (!dataPath) {
+      console.warn('Limpeza cancelada: caminho de dados ausente.', { dataPath });
       return;
     }
     const collPath = `${dataPath}/${collName}`;
@@ -1778,6 +1800,22 @@ export default function App() {
         await batch.commit();
         console.log(`Lote ${Math.floor(i/500) + 1} concluído.`);
       }
+
+      const setterMap: Record<string, React.Dispatch<React.SetStateAction<any[]>>> = {
+        sales: setSalesData,
+        purchases: setPurchasesData,
+        bankTransactions: setBankData,
+        stock: setStockData,
+        financialRecords: setFinancialData,
+        wasteRecords: setWasteData,
+        staffConsumption: setStaffConsumptionData,
+        staffPayments: setStaffPaymentsData,
+        recipes: setRecipesData,
+      };
+      if (setterMap[collName]) {
+        setterMap[collName]([]);
+      }
+
       alert(`Dados de "${displayName}" limpos com sucesso!`);
     } catch (error) {
       console.error(`Erro ao limpar ${collName}:`, error);
@@ -2686,6 +2724,7 @@ export default function App() {
                 bank={filteredBankCashFlow} 
                 financial={financialData}
                 dataPath={dataPath || getBasePath()}
+                selectedMonths={selectedMonthsCashflow}
               />
             </motion.div>
           ) : activeTab === 'waste' ? (
