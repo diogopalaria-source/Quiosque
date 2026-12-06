@@ -260,32 +260,33 @@ export const ALIASMAP: Record<string, string> = {
   'espresso': 'Espresso origens pequeno'
 };
 
-export const findWasteProduct = (productName: string) => {
+export const findWasteProduct = (productName: string, customProducts: StaffProduct[] = []) => {
   const normalized = productName.toLowerCase().trim();
+  const allProducts = [...FIXED_STAFF_PRODUCTS, ...customProducts];
   
   // Try mapping via explicit translation / alias dictionary first
   if (normalized === 'carne suculenta' || normalized.includes('carne suculenta')) {
-    return FIXED_STAFF_PRODUCTS.find(p => p.nome === 'Pão com carne suculenta') || null;
+    return allProducts.find(p => p.nome === 'Pão com carne suculenta') || null;
   }
 
   // Check aliases directly first (exact alias key, or key contained in the text, or text contained in alias key)
   const aliasMatchKey = Object.keys(ALIASMAP).find(k => k === normalized || normalized.startsWith(k) || k.startsWith(normalized));
   if (aliasMatchKey) {
     const mappedName = ALIASMAP[aliasMatchKey];
-    const product = FIXED_STAFF_PRODUCTS.find(p => p.nome.toLowerCase() === mappedName.toLowerCase());
+    const product = allProducts.find(p => p.nome.toLowerCase() === mappedName.toLowerCase());
     if (product) return product;
   }
 
-  // Exact match with FIXED_STAFF_PRODUCTS
-  let product = FIXED_STAFF_PRODUCTS.find(p => p.nome.toLowerCase() === normalized);
+  // Exact match with all products
+  let product = allProducts.find(p => p.nome.toLowerCase() === normalized);
   if (product) return product;
 
   // Prefix match
-  product = FIXED_STAFF_PRODUCTS.find(p => normalized.startsWith(p.nome.toLowerCase()));
+  product = allProducts.find(p => normalized.startsWith(p.nome.toLowerCase()));
   if (product) return product;
 
   // Postfix/Infix match: is any product name contained inside the normalized name?
-  product = FIXED_STAFF_PRODUCTS.find(p => normalized.includes(p.nome.toLowerCase()));
+  product = allProducts.find(p => normalized.includes(p.nome.toLowerCase()));
   if (product) return product;
 
   return null;
@@ -353,6 +354,39 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
 }) => {
   const [activeMode, setActiveMode] = React.useState<Mode>(initialMode);
   const [systemStaffList, setSystemStaffList] = React.useState<any[]>([]);
+
+  const [customStaffProducts, setCustomStaffProducts] = React.useState<StaffProduct[]>([]);
+  React.useEffect(() => {
+    const fetchCustomProducts = async () => {
+      try {
+        const colRef = collection(db, `${userId}/staffProducts`);
+        const snap = await getDocs(colRef);
+        if (!snap.empty) {
+          const loaded: StaffProduct[] = [];
+          snap.forEach(d => {
+            loaded.push({ id: d.id, ...d.data() } as StaffProduct);
+          });
+          setCustomStaffProducts(loaded);
+        }
+      } catch (err) {
+        console.error('Error fetching custom staff products:', err);
+      }
+    };
+    if (userId) {
+      fetchCustomProducts();
+    }
+  }, [userId]);
+
+  const staffProductsData = React.useMemo(() => {
+    const map = new Map<string, StaffProduct>();
+    FIXED_STAFF_PRODUCTS.forEach(p => map.set(p.id, p));
+    customStaffProducts.forEach(p => map.set(p.id, p));
+    return Array.from(map.values()).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+  }, [customStaffProducts]);
+
+  const findProduct = React.useCallback((productName: string) => {
+    return findWasteProduct(productName, customStaffProducts);
+  }, [customStaffProducts]);
 
   // Estados reativos locais com suporte a cache instantâneo e auto-atualização sem reload
   const [wasteRecords, setWasteRecords] = React.useState<WasteRecord[]>(() => {
@@ -497,8 +531,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
   const [statementFilter, setStatementFilter] = React.useState<'all' | 'consumption' | 'payment'>('all');
   const [paymentsFilter, setPaymentsFilter] = React.useState<'all' | 'debit' | 'credit'>('all');
 
-  // Fixed staff products from CSV list
-  const staffProductsData = FIXED_STAFF_PRODUCTS;
+  // staffProductsData is already defined above with custom products included
 
   const getProductDiscount = React.useCallback((productId: string, defaultDiscount: number) => {
     const override = staffDiscountOverrides.find(o => o.productId === productId);
@@ -1017,7 +1050,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
     }
   };
 
-  const selectedProduct = FIXED_STAFF_PRODUCTS.find(p => p.id === consumptionForm.produtoId);
+  const selectedProduct = staffProductsData.find(p => p.id === consumptionForm.produtoId);
   const quantidade = Number(consumptionForm.quantidade) || 1;
   const numParticipantes = 1 + consumptionForm.divididoCom.length;
   
@@ -1070,7 +1103,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       .sort((a, b) => normalizeDateForFilter(b.data).localeCompare(normalizeDateForFilter(a.data)));
 
     const tableData = filteredRecords.map(item => {
-      const product = findWasteProduct(item.produto);
+      const product = findProduct(item.produto);
       const unitPrice = product ? product.precoCheio : 0;
       const totalPrice = unitPrice * item.quantidade;
 
@@ -1085,7 +1118,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
     });
 
     const totalValue = filteredRecords.reduce((acc, item) => {
-      const product = findWasteProduct(item.produto);
+      const product = findProduct(item.produto);
       const unitPrice = product ? product.precoCheio : 0;
       return acc + (unitPrice * item.quantidade);
     }, 0);
@@ -1243,7 +1276,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       return;
     }
 
-    const product = FIXED_STAFF_PRODUCTS.find(p => p.id === consumptionForm.produtoId);
+    const product = staffProductsData.find(p => p.id === consumptionForm.produtoId);
     if (!product) return;
 
     if (product.nome === 'Kit Lanche') {
@@ -1495,7 +1528,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       // Purchase cost
       const rawProductName = (c.produto || '').trim();
       const productName = rawProductName.split(' (Qtd:')[0].split(' [Dividido entre:')[0].trim();
-      const resolvedProduct = findWasteProduct(productName);
+      const resolvedProduct = findProduct(productName);
       const standardName = resolvedProduct ? resolvedProduct.nome : productName;
       const qty = Number(c.quantidade) || 1;
 
@@ -2047,7 +2080,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
     };
 
     const getRecordCost = (record: any) => {
-      const product = findWasteProduct(record.produto);
+      const product = findProduct(record.produto);
       const price = product ? product.precoCheio : 0;
       const quantity = record.quantidade || 0;
       if (!quantity) return 0;
@@ -2117,7 +2150,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
     };
 
     return records.reduce((acc, record) => {
-      const product = findWasteProduct(record.produto);
+      const product = findProduct(record.produto);
       const price = product ? product.precoCheio : 0;
       const totalValue = price * record.quantidade;
       const totalCost = getRecordCost(record);
@@ -2303,7 +2336,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
                               className="absolute z-50 w-full mt-2 bg-white border border-slate-100 rounded-2xl shadow-2xl max-h-60 overflow-y-auto custom-scrollbar overflow-hidden"
                             >
                               <div className="p-2 space-y-1">
-                                {FIXED_STAFF_PRODUCTS
+                                {staffProductsData
                                   .filter(p => p.nome !== 'Kit Lanche' && p.nome.toLowerCase().includes(wasteProductSearch.toLowerCase()))
                                   .map(p => (
                                     <button
@@ -2320,7 +2353,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
                                       <ChevronRight className="w-4 h-4 text-slate-200 group-hover:text-slate-400 transition-colors" />
                                     </button>
                                   ))}
-                                {FIXED_STAFF_PRODUCTS.filter(p => p.nome.toLowerCase().includes(wasteProductSearch.toLowerCase())).length === 0 && (
+                                {staffProductsData.filter(p => p.nome.toLowerCase().includes(wasteProductSearch.toLowerCase())).length === 0 && (
                                   <div className="px-5 py-8 text-center">
                                     <p className="text-slate-400 text-xs font-bold italic mb-2">Produto não encontrado na lista padrão</p>
                                     <p className="text-[10px] text-slate-300 uppercase font-black">Você pode continuar digitando o nome</p>
@@ -2589,7 +2622,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
                       }
 
                       return filteredRecords.map((item, idx) => {
-                        const product = findWasteProduct(item.produto);
+                        const product = findProduct(item.produto);
                         const unitPrice = product ? product.precoCheio : 0;
                         const totalPrice = unitPrice * item.quantidade;
 

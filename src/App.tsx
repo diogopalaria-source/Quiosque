@@ -1161,6 +1161,169 @@ export default function App() {
     applyStockCorrections();
   }, [dataPath, user]);
 
+  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 10)
+  useEffect(() => {
+    if (!dataPath || !user) return;
+    const resetKey = 'clean_db_reset_version_v10';
+    if (sessionStorage.getItem(resetKey) === 'true') return;
+
+    const performCleanResetAndImport = async () => {
+      try {
+        console.log('--- STARTING CLEAN DATABASE RESET AND OFFICIAL FILES IMPORT ---');
+        
+        // 1. Clear 'sales' collection completely to avoid any duplication
+        try {
+          const salesSnap = await getDocs(collection(db, `${dataPath}/sales`));
+          if (!salesSnap.empty) {
+            const batch = writeBatch(db);
+            salesSnap.docs.forEach(d => batch.delete(d.ref));
+            await batch.commit();
+            console.log('Cleared sales collection.');
+          }
+        } catch (e) {
+          console.warn('Error clearing sales:', e);
+        }
+
+        // 2. Clear and re-import financialRecords from Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv
+        try {
+          const finSnap = await getDocs(collection(db, `${dataPath}/financialRecords`));
+          if (!finSnap.empty) {
+            for (let i = 0; i < finSnap.docs.length; i += 500) {
+              const chunk = finSnap.docs.slice(i, i + 500);
+              const batch = writeBatch(db);
+              chunk.forEach(d => batch.delete(d.ref));
+              await batch.commit();
+            }
+          }
+
+          const resFin = await fetch('/assets/aistudio/Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv');
+          if (resFin.ok) {
+            const textFin = await resFin.text();
+            Papa.parse(textFin, {
+              header: true,
+              skipEmptyLines: true,
+              complete: async (results) => {
+                if (results.data && results.data.length > 0) {
+                  const occurrences: Record<string, number> = {};
+                  const parsedItems = (results.data as any[]).map(row => {
+                    const rawMes = row['Mês'] || row['Mes'] || '';
+                    const rawValor = row['Valor'] || '';
+                    const tipo = row['Tipo'] || 'Custo';
+                    const classificacao = row['Classificação'] || row['Classificacao'] || 'Geral';
+                    const detalhes = row['Detalhes'] || '';
+                    const observacoes = row['Observações'] || row['Observacoes'] || '';
+                    
+                    const valorNum = parseCSVAmount(rawValor);
+                    const normalizedMes = normalizeMonth(rawMes);
+
+                    if (!normalizedMes || valorNum === 0) return null;
+
+                    return {
+                      mes: normalizedMes,
+                      valor: valorNum,
+                      tipo: tipo.toLowerCase().includes('rec') ? 'Receita' : 'Despesa',
+                      classificacao,
+                      detalhes,
+                      observacoes
+                    };
+                  }).filter(Boolean).map((item: any) => {
+                    const key = `${item.mes}_${item.tipo}_${item.classificacao}_${item.detalhes}_${item.valor}`.toLowerCase().trim();
+                    occurrences[key] = (occurrences[key] || 0) + 1;
+                    return { ...item, seq: occurrences[key] };
+                  });
+
+                  if (parsedItems.length > 0) {
+                    for (let i = 0; i < parsedItems.length; i += 400) {
+                      const chunk = parsedItems.slice(i, i + 400);
+                      const batch = writeBatch(db);
+                      chunk.forEach((item) => {
+                        const id = generateDeterministicId(item, 'financialRecords');
+                        const docRef = doc(db, `${dataPath}/financialRecords`, id);
+                        batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+                      });
+                      await batch.commit();
+                    }
+                    console.log(`Imported ${parsedItems.length} financial records successfully.`);
+                  }
+                }
+              }
+            });
+          }
+        } catch (e) {
+          console.error('Error resetting financialRecords:', e);
+        }
+
+        // 3. Clear and re-import bankTransactions from Extrato novembro.txt
+        try {
+          const bankSnap = await getDocs(collection(db, `${dataPath}/bankTransactions`));
+          if (!bankSnap.empty) {
+            for (let i = 0; i < bankSnap.docs.length; i += 500) {
+              const chunk = bankSnap.docs.slice(i, i + 500);
+              const batch = writeBatch(db);
+              chunk.forEach(d => batch.delete(d.ref));
+              await batch.commit();
+            }
+          }
+
+          const resBank = await fetch('/assets/aistudio/Extrato_novembro_4784a0b0.txt');
+          if (resBank.ok) {
+            const textBank = await resBank.text();
+            const lines = textBank.split('\n').map(l => l.trim()).filter(Boolean);
+            if (lines.length > 0) {
+              const occurrences: Record<string, number> = {};
+              const parsedItems = lines.map(line => {
+                const lower = line.toLowerCase();
+                if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return null;
+                const parts = line.split(';').map(p => p.trim()).filter(Boolean);
+                if (parts.length >= 3) {
+                  const rawData = normalizeDayDate(parts[0]);
+                  const rawValor = parts[parts.length - 1];
+                  const descricao = parts.slice(1, parts.length - 1).join('; ');
+                  const valorNum = parseCSVAmount(rawValor);
+                  return {
+                    data: rawData,
+                    descricao,
+                    categoria: 'Outros',
+                    valor: Math.abs(valorNum),
+                    tipo: valorNum >= 0 ? 'Entrada' : 'Saída'
+                  };
+                }
+                return null;
+              }).filter(Boolean).map((item: any) => {
+                const key = `${item.data}_${item.descricao}_${item.valor}_${item.tipo}`.toLowerCase().trim();
+                occurrences[key] = (occurrences[key] || 0) + 1;
+                return { ...item, seq: occurrences[key] };
+              });
+
+              if (parsedItems.length > 0) {
+                for (let i = 0; i < parsedItems.length; i += 400) {
+                  const chunk = parsedItems.slice(i, i + 400);
+                  const batch = writeBatch(db);
+                  chunk.forEach((item) => {
+                    const id = generateDeterministicId(item, 'bankTransactions');
+                    const docRef = doc(db, `${dataPath}/bankTransactions`, id);
+                    batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+                  });
+                  await batch.commit();
+                }
+                console.log(`Imported ${parsedItems.length} bank transactions successfully.`);
+              }
+            }
+          }
+        } catch (e) {
+          console.error('Error resetting bankTransactions:', e);
+        }
+
+        sessionStorage.setItem(resetKey, 'true');
+        console.log('--- CLEAN RESET AND IMPORT COMPLETED SUCCESSFULLY ---');
+      } catch (err) {
+        console.error('Error during clean database reset and import:', err);
+      }
+    };
+
+    performCleanResetAndImport();
+  }, [dataPath, user]);
+
   // Expurgo automático dos registros de auditoria de logs (mantendo sempre os últimos 10 dias)
   // Roda automaticamente em segundo plano na conexão do sistema, idêntico à sincronização de estoque
   useEffect(() => {
@@ -1845,11 +2008,14 @@ export default function App() {
     }
   };
 
-  // Sync selected months when data is loaded
+  // Sync selected months when data is loaded (defaulting to latest month)
   React.useEffect(() => {
     if (availableMonths.length > 0) {
       setSelectedMonths(prev => {
-        if (prev.length === 0) return availableMonths;
+        if (prev.length === 0) {
+          const latest = availableMonths[availableMonths.length - 1];
+          return latest ? [latest] : availableMonths;
+        }
         const hasNewMonths = availableMonths.some(m => !prev.includes(m));
         if (hasNewMonths) return sortMonths(Array.from(new Set([...prev, ...availableMonths])));
         return prev;
@@ -1860,7 +2026,10 @@ export default function App() {
   React.useEffect(() => {
     if (availableMonths.length > 0) {
       setSelectedMonthsCashflow(prev => {
-        if (prev.length === 0) return availableMonths;
+        if (prev.length === 0) {
+          const latest = availableMonths[availableMonths.length - 1];
+          return latest ? [latest] : availableMonths;
+        }
         const hasNewMonths = availableMonths.some(m => !prev.includes(m));
         if (hasNewMonths) return sortMonths(Array.from(new Set([...prev, ...availableMonths])));
         return prev;
@@ -2723,6 +2892,7 @@ export default function App() {
               <CashFlow 
                 bank={filteredBankCashFlow} 
                 financial={financialData}
+                sales={filteredSales}
                 dataPath={dataPath || getBasePath()}
                 selectedMonths={selectedMonthsCashflow}
               />

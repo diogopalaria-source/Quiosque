@@ -9,7 +9,10 @@ import {
   ArrowUpRight,
   ArrowDownRight,
   Search,
-  X
+  X,
+  TrendingDown,
+  Zap,
+  Percent
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -22,6 +25,7 @@ import {
 } from 'recharts';
 import { FinancialRecord } from '../types';
 import { formatCurrency, cn } from '../lib/utils';
+import { MultiSelect } from './MultiSelect';
 
 interface MultiLevelAnalysisProps {
   financial: FinancialRecord[];
@@ -51,70 +55,88 @@ const formatCompactBRL = (value: number): string => {
 export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financial = [] }) => {
   // Master Filter: Nível 1 (apenas Despesa ou Receita)
   const [selectedTipo, setSelectedTipo] = useState<'Despesa' | 'Receita'>('Despesa');
-  const [selectedClassificacao, setSelectedClassificacao] = useState<string>('Todos');
-  const [selectedDetalhe, setSelectedDetalhe] = useState<string>('Todos');
-  const [selectedObservacao, setSelectedObservacao] = useState<string>('Todos');
+  const [selectedClassifications, setSelectedClassifications] = useState<string[]>([]);
+  const [selectedDetalhes, setSelectedDetalhes] = useState<string[]>([]);
+  const [selectedObservacoes, setSelectedObservacoes] = useState<string[]>([]);
   const [searchTerm, setSearchTerm] = useState<string>('');
 
   const [expandedTipo, setExpandedTipo] = useState<Record<string, boolean>>({ 'Despesa': true, 'Receita': true });
   const [expandedClass, setExpandedClass] = useState<Record<string, boolean>>({});
   const [expandedDetail, setExpandedDetail] = useState<Record<string, boolean>>({});
 
-  // Cascata inteligente Nível 1 -> Nível 2 -> Nível 3 -> Nível 4
+  const [selectedPeakMonthFilter, setSelectedPeakMonthFilter] = useState<string | null>(null);
+
+  const handleSelectObservationHighlight = (obsName: string) => {
+    if (!obsName || obsName.includes('Nenhum') || obsName === '-') return;
+    if (selectedObservacoes.length === 1 && selectedObservacoes[0] === obsName) {
+      setSelectedObservacoes([]);
+      return;
+    }
+    const match = level1Records.find(f => getObservacoes(f) === obsName);
+    if (match) {
+      const tipo = getTipo(match);
+      const cls = getClassificacao(match);
+      const det = getDetalhes(match);
+
+      setSelectedTipo(tipo);
+      setSelectedClassifications([cls]);
+      setSelectedDetalhes([det]);
+      setSelectedObservacoes([obsName]);
+
+      const classKey = `${tipo}__${cls}`;
+      const detailKey = `${classKey}__${det}`;
+      setExpandedClass(prev => ({ ...prev, [classKey]: true }));
+      setExpandedDetail(prev => ({ ...prev, [detailKey]: true }));
+      setExpandedTipo(prev => ({ ...prev, [tipo]: true }));
+    }
+  };
+
+  const handleSelectPeakMonth = (month: string) => {
+    if (!month || month === '-') return;
+    if (selectedPeakMonthFilter === month) {
+      setSelectedPeakMonthFilter(null);
+    } else {
+      setSelectedPeakMonthFilter(month);
+    }
+  };
+
+  // Base records for selected Tipo
   const level1Records = useMemo(() => {
     return financial.filter(f => getTipo(f) === selectedTipo);
   }, [financial, selectedTipo]);
 
+  // Cascading options for Level 2 (Classificação)
   const classificationsList = useMemo(() => {
     const set = new Set<string>();
     level1Records.forEach(f => set.add(getClassificacao(f)));
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [level1Records]);
 
-  const effectiveClassificacao = useMemo(() => {
-    if (selectedClassificacao !== 'Todos' && classificationsList.includes(selectedClassificacao)) {
-      return selectedClassificacao;
-    }
-    return 'Todos';
-  }, [selectedClassificacao, classificationsList]);
-
   const level2Records = useMemo(() => {
-    if (effectiveClassificacao === 'Todos') return level1Records;
-    return level1Records.filter(f => getClassificacao(f) === effectiveClassificacao);
-  }, [level1Records, effectiveClassificacao]);
+    if (selectedClassifications.length === 0) return level1Records;
+    return level1Records.filter(f => selectedClassifications.includes(getClassificacao(f)));
+  }, [level1Records, selectedClassifications]);
 
+  // Cascading options for Level 3 (Detalhes)
   const detalhesList = useMemo(() => {
     const set = new Set<string>();
     level2Records.forEach(f => set.add(getDetalhes(f)));
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [level2Records]);
 
-  const effectiveDetalhe = useMemo(() => {
-    if (selectedDetalhe !== 'Todos' && detalhesList.includes(selectedDetalhe)) {
-      return selectedDetalhe;
-    }
-    return 'Todos';
-  }, [selectedDetalhe, detalhesList]);
-
   const level3Records = useMemo(() => {
-    if (effectiveDetalhe === 'Todos') return level2Records;
-    return level2Records.filter(f => getDetalhes(f) === effectiveDetalhe);
-  }, [level2Records, effectiveDetalhe]);
+    if (selectedDetalhes.length === 0) return level2Records;
+    return level2Records.filter(f => selectedDetalhes.includes(getDetalhes(f)));
+  }, [level2Records, selectedDetalhes]);
 
+  // Cascading options for Level 4 (Observações)
   const observacoesList = useMemo(() => {
     const set = new Set<string>();
     level3Records.forEach(f => set.add(getObservacoes(f)));
     return Array.from(set).sort((a, b) => a.localeCompare(b, 'pt-BR'));
   }, [level3Records]);
 
-  const effectiveObservacao = useMemo(() => {
-    if (selectedObservacao !== 'Todos' && observacoesList.includes(selectedObservacao)) {
-      return selectedObservacao;
-    }
-    return 'Todos';
-  }, [selectedObservacao, observacoesList]);
-
-  // Extract all available months from the current financial dataset sorted chronologically
+  // Extract all available months sorted chronologically
   const monthsList = useMemo(() => {
     const set = new Set<string>();
     financial.forEach(f => {
@@ -131,11 +153,13 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
     });
   }, [financial]);
 
-  // Final filtered records (Levels 1-4 + Text Search)
+  // Final filtered records (Levels 1-4 multi-select + Peak Month + Text Search)
   const filteredRecords = useMemo(() => {
-    let base = effectiveObservacao === 'Todos'
-      ? level3Records
-      : level3Records.filter(f => getObservacoes(f) === effectiveObservacao);
+    let base = level3Records.filter(f => {
+      if (selectedObservacoes.length > 0 && !selectedObservacoes.includes(getObservacoes(f))) return false;
+      if (selectedPeakMonthFilter && f.mes !== selectedPeakMonthFilter) return false;
+      return true;
+    });
 
     if (searchTerm.trim()) {
       const term = searchTerm.toLowerCase().trim();
@@ -147,17 +171,97 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
       });
     }
     return base;
-  }, [level3Records, effectiveObservacao, searchTerm]);
+  }, [level3Records, selectedObservacoes, selectedPeakMonthFilter, searchTerm]);
 
-  // Breadcrumb describing current active selection
+  // Breadcrumb describing active filter path
   const activeFilterPath = useMemo(() => {
     const parts: string[] = [selectedTipo === 'Despesa' ? 'Custos / Despesas' : 'Receitas'];
-    if (effectiveClassificacao !== 'Todos') parts.push(effectiveClassificacao);
-    if (effectiveDetalhe !== 'Todos') parts.push(effectiveDetalhe);
-    if (effectiveObservacao !== 'Todos') parts.push(effectiveObservacao);
+    if (selectedClassifications.length > 0) {
+      parts.push(selectedClassifications.length === 1 ? selectedClassifications[0] : `${selectedClassifications.length} classificações`);
+    }
+    if (selectedDetalhes.length > 0) {
+      parts.push(selectedDetalhes.length === 1 ? selectedDetalhes[0] : `${selectedDetalhes.length} detalhes`);
+    }
+    if (selectedObservacoes.length > 0) {
+      parts.push(selectedObservacoes.length === 1 ? selectedObservacoes[0] : `${selectedObservacoes.length} observações`);
+    }
+    if (selectedPeakMonthFilter) {
+      parts.push(`Mês: ${selectedPeakMonthFilter}`);
+    }
     if (searchTerm.trim()) parts.push(`"${searchTerm.trim()}"`);
     return parts.join(' ➔ ');
-  }, [selectedTipo, effectiveClassificacao, effectiveDetalhe, effectiveObservacao, searchTerm]);
+  }, [selectedTipo, selectedClassifications, selectedDetalhes, selectedObservacoes, selectedPeakMonthFilter, searchTerm]);
+
+  // MoM Extremes for Level 4 (Observações) between latest month and previous month (By Value & By Percentage)
+  const momExtremes = useMemo(() => {
+    if (monthsList.length < 2 || filteredRecords.length === 0) {
+      return { 
+        maxIncVal: { name: 'Nenhum', val: 0, pct: 0, from: '-', to: '-' },
+        maxIncPct: { name: 'Nenhum', val: 0, pct: 0, from: '-', to: '-' },
+        maxDecVal: { name: 'Nenhum', val: 0, pct: 0, from: '-', to: '-' },
+        maxDecPct: { name: 'Nenhum', val: 0, pct: 0, from: '-', to: '-' },
+      };
+    }
+
+    const lastMonth = monthsList[monthsList.length - 1];
+    const prevMonth = monthsList[monthsList.length - 2];
+
+    const obsMap: Record<string, { lastVal: number; prevVal: number; diff: number; pct: number }> = {};
+    filteredRecords.forEach(f => {
+      const obs = getObservacoes(f);
+      const mes = f.mes;
+      const val = Number(f.valor) || 0;
+      if (mes === lastMonth || mes === prevMonth) {
+        if (!obsMap[obs]) {
+          obsMap[obs] = { lastVal: 0, prevVal: 0, diff: 0, pct: 0 };
+        }
+        if (mes === lastMonth) obsMap[obs].lastVal += val;
+        if (mes === prevMonth) obsMap[obs].prevVal += val;
+      }
+    });
+
+    Object.keys(obsMap).forEach(obs => {
+      const data = obsMap[obs];
+      data.diff = data.lastVal - data.prevVal;
+      if (data.prevVal > 0) {
+        data.pct = ((data.lastVal - data.prevVal) / data.prevVal) * 100;
+      } else if (data.lastVal > 0) {
+        data.pct = 100;
+      } else {
+        data.pct = 0;
+      }
+    });
+
+    let incVal = { name: 'Nenhum aumento', val: -Infinity, pct: 0, from: prevMonth, to: lastMonth };
+    let incPct = { name: 'Nenhum aumento', val: 0, pct: -Infinity, from: prevMonth, to: lastMonth };
+    let decVal = { name: 'Nenhuma queda', val: Infinity, pct: 0, from: prevMonth, to: lastMonth };
+    let decPct = { name: 'Nenhuma queda', val: 0, pct: Infinity, from: prevMonth, to: lastMonth };
+
+    Object.entries(obsMap).forEach(([obs, data]) => {
+      if (data.diff > incVal.val) {
+        incVal = { name: obs, val: data.diff, pct: data.pct, from: prevMonth, to: lastMonth };
+      }
+      if (data.pct > incPct.pct && data.diff > 0) {
+        incPct = { name: obs, val: data.diff, pct: data.pct, from: prevMonth, to: lastMonth };
+      }
+      if (data.diff < decVal.val) {
+        decVal = { name: obs, val: data.diff, pct: data.pct, from: prevMonth, to: lastMonth };
+      }
+      if (data.pct < decPct.pct && data.diff < 0) {
+        decPct = { name: obs, val: data.diff, pct: data.pct, from: prevMonth, to: lastMonth };
+      }
+    });
+
+    const incIncValid = (item: any) => (item.pct === -Infinity || item.pct <= 0 ? { name: 'Nenhum aumento', val: 0, pct: 0, from: item.from, to: item.to } : item);
+    const decDecValid = (item: any) => (item.pct === Infinity || item.pct >= 0 ? { name: 'Nenhuma queda', val: 0, pct: 0, from: item.from, to: item.to } : item);
+
+    return {
+      maxIncVal: incVal.val === -Infinity || incVal.val <= 0 ? { name: 'Nenhum aumento', val: 0, pct: 0, from: prevMonth, to: lastMonth } : incVal,
+      maxIncPct: incIncValid(incPct),
+      maxDecVal: decVal.val === Infinity || decVal.val >= 0 ? { name: 'Nenhuma queda', val: 0, pct: 0, from: prevMonth, to: lastMonth } : decVal,
+      maxDecPct: decDecValid(decPct),
+    };
+  }, [filteredRecords, monthsList]);
 
   // Highlights / Stats computation
   const highlights = useMemo(() => {
@@ -297,7 +401,6 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
       obsNode.monthly[mes] = (obsNode.monthly[mes] || 0) + val;
     });
 
-    // Sort obsList descending by total
     Object.values(tree).forEach(tipoNode => {
       Object.values(tipoNode.classes).forEach(classNode => {
         Object.values(classNode.details).forEach(detailNode => {
@@ -323,9 +426,9 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
   const handleTipoChange = (tipo: 'Despesa' | 'Receita') => {
     if (tipo === selectedTipo) return;
     setSelectedTipo(tipo);
-    setSelectedClassificacao('Todos');
-    setSelectedDetalhe('Todos');
-    setSelectedObservacao('Todos');
+    setSelectedClassifications([]);
+    setSelectedDetalhes([]);
+    setSelectedObservacoes([]);
     setSearchTerm('');
     setExpandedClass({});
     setExpandedDetail({});
@@ -333,18 +436,18 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
   };
 
   const handleClearSubFilters = () => {
-    setSelectedClassificacao('Todos');
-    setSelectedDetalhe('Todos');
-    setSelectedObservacao('Todos');
+    setSelectedClassifications([]);
+    setSelectedDetalhes([]);
+    setSelectedObservacoes([]);
     setSearchTerm('');
     setExpandedClass({});
     setExpandedDetail({});
   };
 
   const hasSubFilters =
-    effectiveClassificacao !== 'Todos' ||
-    effectiveDetalhe !== 'Todos' ||
-    effectiveObservacao !== 'Todos' ||
+    selectedClassifications.length > 0 ||
+    selectedDetalhes.length > 0 ||
+    selectedObservacoes.length > 0 ||
     searchTerm.trim() !== '';
 
   const isReceita = selectedTipo === 'Receita';
@@ -365,7 +468,7 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
               Análise Multinível de Gestão (4 Níveis)
             </h3>
             <p className="text-xs text-slate-500 font-medium mt-0.5">
-              Escolha o filtro Master (Custos ou Receitas) e navegue em cascata pelos níveis abaixo.
+              Filtre por tipo Master (Custos ou Receitas) e selecione múltiplos itens em cada nível.
             </p>
           </div>
 
@@ -408,66 +511,52 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
           </div>
         </div>
 
-        {/* Cascading Level Filters Grid (Nível 2 -> Nível 3 -> Nível 4 + Busca) */}
+        {/* Cascading Level Multi-Select Filters Grid */}
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 pt-4 border-t border-slate-100">
           <div>
             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1.5">
-              Nível 2: Classificação ({classificationsList.length})
+              Nível 2: Classificação
             </label>
-            <select
-              value={effectiveClassificacao}
-              onChange={(e) => {
-                setSelectedClassificacao(e.target.value);
-                setSelectedDetalhe('Todos');
-                setSelectedObservacao('Todos');
+            <MultiSelect
+              options={classificationsList}
+              selected={selectedClassifications}
+              onChange={(sel) => {
+                setSelectedClassifications(sel);
+                setSelectedDetalhes([]);
+                setSelectedObservacoes([]);
                 setExpandedClass({});
                 setExpandedDetail({});
               }}
-              className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-500"
-            >
-              <option value="Todos">Todas as Classificações ({classificationsList.length})</option>
-              {classificationsList.map(c => (
-                <option key={c} value={c}>{c}</option>
-              ))}
-            </select>
+              placeholder="Todas as Classificações"
+            />
           </div>
 
           <div>
             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1.5">
-              Nível 3: Detalhes ({detalhesList.length})
+              Nível 3: Detalhes
             </label>
-            <select
-              value={effectiveDetalhe}
-              onChange={(e) => {
-                setSelectedDetalhe(e.target.value);
-                setSelectedObservacao('Todos');
+            <MultiSelect
+              options={detalhesList}
+              selected={selectedDetalhes}
+              onChange={(sel) => {
+                setSelectedDetalhes(sel);
+                setSelectedObservacoes([]);
                 setExpandedDetail({});
               }}
-              disabled={detalhesList.length === 0}
-              className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-500 disabled:opacity-50"
-            >
-              <option value="Todos">Todos os Detalhes ({detalhesList.length})</option>
-              {detalhesList.map(d => (
-                <option key={d} value={d}>{d}</option>
-              ))}
-            </select>
+              placeholder="Todos os Detalhes"
+            />
           </div>
 
           <div>
             <label className="block text-[10px] font-black text-slate-400 uppercase tracking-wider mb-1.5">
-              Nível 4: Observações ({observacoesList.length})
+              Nível 4: Observações
             </label>
-            <select
-              value={effectiveObservacao}
-              onChange={(e) => setSelectedObservacao(e.target.value)}
-              disabled={observacoesList.length === 0}
-              className="w-full px-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-500 disabled:opacity-50"
-            >
-              <option value="Todos">Todas as Observações ({observacoesList.length})</option>
-              {observacoesList.map(o => (
-                <option key={o} value={o}>{o}</option>
-              ))}
-            </select>
+            <MultiSelect
+              options={observacoesList}
+              selected={selectedObservacoes}
+              onChange={(sel) => setSelectedObservacoes(sel)}
+              placeholder="Todas as Observações"
+            />
           </div>
 
           <div>
@@ -481,19 +570,23 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
                 value={searchTerm}
                 onChange={(e) => setSearchTerm(e.target.value)}
                 placeholder="Filtrar por nome, obs..."
-                className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-500"
+                className="w-full pl-9 pr-3 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-semibold text-slate-800 focus:outline-none focus:border-blue-500"
               />
             </div>
           </div>
         </div>
       </div>
 
-      {/* Dynamic Highlights Cards */}
+      {/* Dynamic Highlights Cards (8 Cards - Interactive) */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-gradient-to-br from-blue-50 to-indigo-50/50 p-5 rounded-3xl border border-blue-100 shadow-xs">
+        <div 
+          onClick={handleClearSubFilters}
+          className="bg-gradient-to-br from-blue-50 to-indigo-50/50 p-5 rounded-3xl border border-blue-100 shadow-xs cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group"
+          title="Clique para limpar filtros e ver total geral"
+        >
           <div className="flex items-center justify-between text-blue-600 mb-2">
             <span className="text-[10px] font-black uppercase tracking-widest">Total Acumulado</span>
-            <DollarSign className="w-4 h-4" />
+            <span className="text-[9px] font-bold bg-blue-100 text-blue-800 px-2 py-0.5 rounded-full opacity-0 group-hover:opacity-100 transition-opacity">Limpar Filtros</span>
           </div>
           <h4 className="text-xl font-black text-slate-900 tabular-nums">{formatCurrency(highlights.total)}</h4>
           <p className="text-[10px] text-slate-500 font-bold mt-1 truncate" title={activeFilterPath}>
@@ -501,7 +594,11 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
           </p>
         </div>
 
-        <div className="bg-gradient-to-br from-emerald-50 to-teal-50/50 p-5 rounded-3xl border border-emerald-100 shadow-xs">
+        <div 
+          onClick={handleClearSubFilters}
+          className="bg-gradient-to-br from-emerald-50 to-teal-50/50 p-5 rounded-3xl border border-emerald-100 shadow-xs cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group"
+          title="Clique para limpar filtros"
+        >
           <div className="flex items-center justify-between text-emerald-600 mb-2">
             <span className="text-[10px] font-black uppercase tracking-widest">Média Mensal</span>
             <BarChart3 className="w-4 h-4" />
@@ -510,21 +607,36 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
           <p className="text-[10px] text-slate-500 font-bold mt-1">Média por mês com movimento</p>
         </div>
 
-        <div className="bg-gradient-to-br from-amber-50 to-orange-50/50 p-5 rounded-3xl border border-amber-100 shadow-xs">
+        <div 
+          onClick={() => handleSelectPeakMonth(highlights.peakMonth)}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            selectedPeakMonthFilter === highlights.peakMonth
+              ? "from-amber-100 to-orange-100 border-amber-400 ring-2 ring-amber-500 shadow-md"
+              : "from-amber-50 to-orange-50/50 border-amber-100"
+          )}
+          title={`Clique para filtrar pelo mês de pico (${highlights.peakMonth})`}
+        >
           <div className="flex items-center justify-between text-amber-600 mb-2">
             <span className="text-[10px] font-black uppercase tracking-widest">Mês de Maior Pico</span>
-            <TrendingUp className="w-4 h-4" />
+            <span className="text-[9px] font-bold bg-amber-100 text-amber-800 px-2 py-0.5 rounded-full">
+              {selectedPeakMonthFilter === highlights.peakMonth ? 'Filtrado ✕' : '🔍 Filtrar'}
+            </span>
           </div>
           <h4 className="text-xl font-black text-slate-900 tabular-nums">{formatCurrency(highlights.peakValue)}</h4>
           <p className="text-[10px] text-amber-700 font-bold mt-1">Referência: {highlights.peakMonth}</p>
         </div>
 
-        <div className={cn(
-          "p-5 rounded-3xl border shadow-xs bg-gradient-to-br",
-          isMoMGood
-            ? "from-emerald-50 to-emerald-100/40 border-emerald-200 text-emerald-900"
-            : "from-rose-50 to-rose-100/40 border-rose-200 text-rose-900"
-        )}>
+        <div 
+          onClick={handleClearSubFilters}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            isMoMGood
+              ? "from-emerald-50 to-emerald-100/40 border-emerald-200 text-emerald-900"
+              : "from-rose-50 to-rose-100/40 border-rose-200 text-rose-900"
+          )}
+          title="Clique para limpar filtros"
+        >
           <div className="flex items-center justify-between mb-2">
             <span className="text-[10px] font-black uppercase tracking-widest opacity-80">Variação Último Mês (MoM)</span>
             {highlights.lastMoMGrowth >= 0 ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
@@ -533,6 +645,106 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
             {highlights.lastMoMGrowth > 0 ? `+${highlights.lastMoMGrowth.toFixed(1)}%` : `${highlights.lastMoMGrowth.toFixed(1)}%`}
           </h4>
           <p className="text-[10px] font-bold opacity-80 mt-1">{highlights.momComparisonLabel}</p>
+        </div>
+
+        <div 
+          onClick={() => handleSelectObservationHighlight(momExtremes.maxIncVal.name)}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            selectedObservacoes.includes(momExtremes.maxIncVal.name)
+              ? "from-violet-100 to-purple-100 border-violet-400 ring-2 ring-violet-500 shadow-md"
+              : "from-violet-50 to-purple-50/50 border-violet-100"
+          )}
+          title={`Clique para filtrar pelo item: ${momExtremes.maxIncVal.name}`}
+        >
+          <div className="flex items-center justify-between text-violet-600 mb-2">
+            <span className="text-[10px] font-black uppercase tracking-widest">Maior Aumento por Valor</span>
+            <span className="text-[9px] font-bold bg-violet-100 text-violet-800 px-2 py-0.5 rounded-full">
+              {selectedObservacoes.includes(momExtremes.maxIncVal.name) ? 'Filtrado ✕' : '🔍 Filtrar'}
+            </span>
+          </div>
+          <h4 className="text-xs font-black text-slate-900 truncate" title={momExtremes.maxIncVal.name}>
+            {momExtremes.maxIncVal.name}
+          </h4>
+          <p className="text-xs font-black text-violet-700 mt-1 tabular-nums">
+            {momExtremes.maxIncVal.val > 0 ? `+${formatCurrency(momExtremes.maxIncVal.val)}` : 'R$ 0,00'}
+            <span className="text-[9px] text-slate-400 block font-normal">{momExtremes.maxIncVal.from} ➔ {momExtremes.maxIncVal.to}</span>
+          </p>
+        </div>
+
+        <div 
+          onClick={() => handleSelectObservationHighlight(momExtremes.maxIncPct.name)}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            selectedObservacoes.includes(momExtremes.maxIncPct.name)
+              ? "from-purple-100 to-indigo-100 border-purple-400 ring-2 ring-purple-500 shadow-md"
+              : "from-purple-50 to-indigo-50/50 border-purple-100"
+          )}
+          title={`Clique para filtrar pelo item: ${momExtremes.maxIncPct.name}`}
+        >
+          <div className="flex items-center justify-between text-purple-600 mb-2">
+            <span className="text-[10px] font-black uppercase tracking-widest">Maior Aumento por %</span>
+            <span className="text-[9px] font-bold bg-purple-100 text-purple-800 px-2 py-0.5 rounded-full">
+              {selectedObservacoes.includes(momExtremes.maxIncPct.name) ? 'Filtrado ✕' : '🔍 Filtrar'}
+            </span>
+          </div>
+          <h4 className="text-xs font-black text-slate-900 truncate" title={momExtremes.maxIncPct.name}>
+            {momExtremes.maxIncPct.name}
+          </h4>
+          <p className="text-xs font-black text-purple-700 mt-1 tabular-nums">
+            {momExtremes.maxIncPct.pct > 0 ? `+${momExtremes.maxIncPct.pct.toFixed(1)}%` : '0%'}
+            <span className="text-[9px] text-slate-400 block font-normal">{momExtremes.maxIncPct.from} ➔ {momExtremes.maxIncPct.to}</span>
+          </p>
+        </div>
+
+        <div 
+          onClick={() => handleSelectObservationHighlight(momExtremes.maxDecVal.name)}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            selectedObservacoes.includes(momExtremes.maxDecVal.name)
+              ? "from-pink-100 to-rose-100 border-pink-400 ring-2 ring-pink-500 shadow-md"
+              : "from-pink-50 to-rose-50/50 border-pink-100"
+          )}
+          title={`Clique para filtrar pelo item: ${momExtremes.maxDecVal.name}`}
+        >
+          <div className="flex items-center justify-between text-pink-600 mb-2">
+            <span className="text-[10px] font-black uppercase tracking-widest">Maior Queda por Valor</span>
+            <span className="text-[9px] font-bold bg-pink-100 text-pink-800 px-2 py-0.5 rounded-full">
+              {selectedObservacoes.includes(momExtremes.maxDecVal.name) ? 'Filtrado ✕' : '🔍 Filtrar'}
+            </span>
+          </div>
+          <h4 className="text-xs font-black text-slate-900 truncate" title={momExtremes.maxDecVal.name}>
+            {momExtremes.maxDecVal.name}
+          </h4>
+          <p className="text-xs font-black text-pink-700 mt-1 tabular-nums">
+            {momExtremes.maxDecVal.val < 0 ? formatCurrency(momExtremes.maxDecVal.val) : 'R$ 0,00'}
+            <span className="text-[9px] text-slate-400 block font-normal">{momExtremes.maxDecVal.from} ➔ {momExtremes.maxDecVal.to}</span>
+          </p>
+        </div>
+
+        <div 
+          onClick={() => handleSelectObservationHighlight(momExtremes.maxDecPct.name)}
+          className={cn(
+            "p-5 rounded-3xl border shadow-xs bg-gradient-to-br cursor-pointer hover:scale-[1.02] active:scale-[0.98] transition-all group",
+            selectedObservacoes.includes(momExtremes.maxDecPct.name)
+              ? "from-rose-100 to-red-100 border-rose-400 ring-2 ring-rose-500 shadow-md"
+              : "from-rose-50 to-red-50/50 border-rose-100"
+          )}
+          title={`Clique para filtrar pelo item: ${momExtremes.maxDecPct.name}`}
+        >
+          <div className="flex items-center justify-between text-rose-600 mb-2">
+            <span className="text-[10px] font-black uppercase tracking-widest">Maior Queda por %</span>
+            <span className="text-[9px] font-bold bg-rose-100 text-rose-800 px-2 py-0.5 rounded-full">
+              {selectedObservacoes.includes(momExtremes.maxDecPct.name) ? 'Filtrado ✕' : '🔍 Filtrar'}
+            </span>
+          </div>
+          <h4 className="text-xs font-black text-slate-900 truncate" title={momExtremes.maxDecPct.name}>
+            {momExtremes.maxDecPct.name}
+          </h4>
+          <p className="text-xs font-black text-rose-700 mt-1 tabular-nums">
+            {momExtremes.maxDecPct.pct < 0 ? `${momExtremes.maxDecPct.pct.toFixed(1)}%` : '0%'}
+            <span className="text-[9px] text-slate-400 block font-normal">{momExtremes.maxDecPct.from} ➔ {momExtremes.maxDecPct.to}</span>
+          </p>
         </div>
       </div>
 
@@ -594,7 +806,7 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
                       {/* LEVEL 2: CLASSIFICAÇÃO */}
                       {isTipoOpen && sortedClasses.map(([classificacao, classNode]) => {
                         const classKey = `${tipo}__${classificacao}`;
-                        const defaultClassOpen = effectiveClassificacao !== 'Todos' || searchTerm.trim() !== '';
+                        const defaultClassOpen = selectedClassifications.length > 0 || searchTerm.trim() !== '';
                         const isClassOpen = expandedClass[classKey] ?? defaultClassOpen;
                         const sortedDetails = Object.entries(classNode.details).sort((a, b) => b[1].total - a[1].total);
 
@@ -622,8 +834,8 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
                             {isClassOpen && sortedDetails.map(([detalhes, detailNode]) => {
                               const detailKey = `${classKey}__${detalhes}`;
                               const defaultDetailOpen =
-                                effectiveDetalhe !== 'Todos' ||
-                                effectiveObservacao !== 'Todos' ||
+                                selectedDetalhes.length > 0 ||
+                                selectedObservacoes.length > 0 ||
                                 searchTerm.trim() !== '';
                               const isDetailOpen = expandedDetail[detailKey] ?? defaultDetailOpen;
 
@@ -762,4 +974,3 @@ export const MultiLevelAnalysis: React.FC<MultiLevelAnalysisProps> = ({ financia
     </div>
   );
 };
-
