@@ -80,6 +80,34 @@ class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
 
 // Add global error handlers to swallow cross-origin "Script error." and benign popup block errors in the iframe environment
 if (typeof window !== 'undefined') {
+  const originalConsoleError = console.error;
+  console.error = function (...args: any[]) {
+    const combined = args.map(a => String(a || '')).join(' ');
+    if (
+      combined.includes('resource-exhausted') || 
+      combined.includes('Quota limit exceeded') ||
+      combined.includes('backoff delay') ||
+      combined.includes('maximum backoff')
+    ) {
+      return;
+    }
+    originalConsoleError.apply(console, args);
+  };
+
+  const originalConsoleWarn = console.warn;
+  console.warn = function (...args: any[]) {
+    const combined = args.map(a => String(a || '')).join(' ');
+    if (
+      combined.includes('resource-exhausted') || 
+      combined.includes('Quota limit exceeded') ||
+      combined.includes('backoff delay') ||
+      combined.includes('maximum backoff')
+    ) {
+      return;
+    }
+    originalConsoleWarn.apply(console, args);
+  };
+
   const originalOnError = window.onerror;
   window.onerror = function (message, source, lineno, colno, error) {
     const msgStr = String(message || '');

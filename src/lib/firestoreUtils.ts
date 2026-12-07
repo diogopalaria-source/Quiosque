@@ -27,6 +27,15 @@ export function sanitizeFirestorePayload<T>(obj: T): T {
 
 export async function safeAddDoc(colRef: CollectionReference<DocumentData>, data: any) {
   const cleanData = sanitizeFirestorePayload(data);
+  if (localStorage.getItem('firestore_quota_exceeded') === 'true') {
+    try {
+      const queueKey = 'app_offline_writes_queue';
+      const existing = JSON.parse(localStorage.getItem(queueKey) || '[]');
+      existing.push({ type: 'add', path: colRef.path, data: cleanData, timestamp: Date.now() });
+      localStorage.setItem(queueKey, JSON.stringify(existing));
+    } catch {}
+    return { id: `offline_${Date.now()}` } as DocumentReference;
+  }
   try {
     return await addDoc(colRef, cleanData);
   } catch (err: any) {
@@ -49,6 +58,15 @@ export async function safeAddDoc(colRef: CollectionReference<DocumentData>, data
 
 export async function safeSetDoc(docRef: DocumentReference<DocumentData>, data: any, options?: any) {
   const cleanData = sanitizeFirestorePayload(data);
+  if (localStorage.getItem('firestore_quota_exceeded') === 'true') {
+    try {
+      const queueKey = 'app_offline_writes_queue';
+      const existing = JSON.parse(localStorage.getItem(queueKey) || '[]');
+      existing.push({ type: 'set', path: docRef.path, data: cleanData, options, timestamp: Date.now() });
+      localStorage.setItem(queueKey, JSON.stringify(existing));
+    } catch {}
+    return;
+  }
   try {
     return options !== undefined ? await setDoc(docRef, cleanData, options) : await setDoc(docRef, cleanData);
   } catch (err: any) {
@@ -71,6 +89,15 @@ export async function safeSetDoc(docRef: DocumentReference<DocumentData>, data: 
 
 export async function safeUpdateDoc(docRef: DocumentReference<DocumentData>, data: any) {
   const cleanData = sanitizeFirestorePayload(data);
+  if (localStorage.getItem('firestore_quota_exceeded') === 'true') {
+    try {
+      const queueKey = 'app_offline_writes_queue';
+      const existing = JSON.parse(localStorage.getItem(queueKey) || '[]');
+      existing.push({ type: 'update', path: docRef.path, data: cleanData, timestamp: Date.now() });
+      localStorage.setItem(queueKey, JSON.stringify(existing));
+    } catch {}
+    return;
+  }
   try {
     return await updateDoc(docRef, cleanData);
   } catch (err: any) {

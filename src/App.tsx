@@ -707,15 +707,15 @@ export default function App() {
     const collections = [
       { name: 'sales', setter: setSalesData },
       { name: 'purchases', setter: setPurchasesData },
-      { name: 'bankTransactions', setter: setBankData },
+      { name: 'bankTransactions', setter: setBankData, adminOnly: true },
       { name: 'stock', setter: setStockData },
-      { name: 'financialRecords', setter: setFinancialData },
+      { name: 'financialRecords', setter: setFinancialData, adminOnly: true },
       { name: 'wasteRecords', setter: setWasteData },
       { name: 'staffConsumption', setter: setStaffConsumptionData },
       { name: 'staffPayments', setter: setStaffPaymentsData },
-      { name: 'recipes', setter: setRecipesData },
+      { name: 'recipes', setter: setRecipesData, adminOnly: true },
       { name: 'staffDiscountOverrides', setter: setStaffDiscountOverrides },
-    ];
+    ].filter(col => !(isAttendant && col.adminOnly));
 
     const loadAllCollections = async () => {
       const todayStr = new Date().toDateString();
@@ -783,7 +783,7 @@ export default function App() {
     };
 
     loadAllCollections();
-  }, [dataPath]);
+  }, [dataPath, isAttendant]);
 
   // Listener para atualizações reativas automáticas em tela (Consumo, Pagamentos, Descartes, Compras, etc.)
   // Mantém os dados da tela 100% atualizados sem disparar novas leituras no Firestore (preserva a cota diária gratuita)
@@ -1164,6 +1164,7 @@ export default function App() {
   // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 13)
   useEffect(() => {
     if (!dataPath || !user) return;
+    if (localStorage.getItem('firestore_quota_exceeded') === 'true') return;
     const resetKey = 'clean_db_reset_version_v13';
     if (sessionStorage.getItem(resetKey) === 'true') return;
 
