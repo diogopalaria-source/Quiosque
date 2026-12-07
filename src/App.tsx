@@ -1161,39 +1161,28 @@ export default function App() {
     applyStockCorrections();
   }, [dataPath, user]);
 
-  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 13)
+  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 14)
   useEffect(() => {
     if (!dataPath || !user) return;
-    if (localStorage.getItem('firestore_quota_exceeded') === 'true') return;
-    const resetKey = 'clean_db_reset_version_v13';
+    const resetKey = 'clean_db_reset_version_v14';
     if (sessionStorage.getItem(resetKey) === 'true') return;
 
     const performCleanResetAndImport = async () => {
       try {
         console.log('--- STARTING CLEAN DATABASE RESET AND OFFICIAL FILES IMPORT ---');
-        
-        // 1. Clear 'sales' collection completely to avoid any duplication
-        try {
-          const salesSnap = await getDocs(collection(db, `${dataPath}/sales`));
-          if (!salesSnap.empty) {
-            const batch = writeBatch(db);
-            salesSnap.docs.forEach(d => batch.delete(d.ref));
-            await batch.commit();
-            console.log('Cleared sales collection.');
-          }
-        } catch (e) {
-          console.warn('Error clearing sales:', e);
-        }
+        const quotaExhausted = localStorage.getItem('firestore_quota_exceeded') === 'true';
 
         // 2. Clear and re-import financialRecords from Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv
         try {
-          const finSnap = await getDocs(collection(db, `${dataPath}/financialRecords`));
-          if (!finSnap.empty) {
-            for (let i = 0; i < finSnap.docs.length; i += 500) {
-              const chunk = finSnap.docs.slice(i, i + 500);
-              const batch = writeBatch(db);
-              chunk.forEach(d => batch.delete(d.ref));
-              await batch.commit();
+          if (!quotaExhausted) {
+            const finSnap = await getDocs(collection(db, `${dataPath}/financialRecords`));
+            if (!finSnap.empty) {
+              for (let i = 0; i < finSnap.docs.length; i += 500) {
+                const chunk = finSnap.docs.slice(i, i + 500);
+                const batch = writeBatch(db);
+                chunk.forEach(d => batch.delete(d.ref));
+                await batch.commit();
+              }
             }
           }
 
@@ -1220,6 +1209,7 @@ export default function App() {
                     if (!normalizedMes || valorNum === 0) return null;
 
                     return {
+                      id: 'fin_' + Math.random().toString(36).substring(2, 9),
                       mes: normalizedMes,
                       valor: valorNum,
                       tipo: tipo.toLowerCase().includes('rec') ? 'Receita' : 'Despesa',
@@ -1234,15 +1224,29 @@ export default function App() {
                   });
 
                   if (parsedItems.length > 0) {
-                    for (let i = 0; i < parsedItems.length; i += 400) {
-                      const chunk = parsedItems.slice(i, i + 400);
-                      const batch = writeBatch(db);
-                      chunk.forEach((item) => {
-                        const id = generateDeterministicId(item, 'financialRecords');
-                        const docRef = doc(db, `${dataPath}/financialRecords`, id);
-                        batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
-                      });
-                      await batch.commit();
+                    setFinancialData(parsedItems);
+                    try {
+                      localStorage.setItem(`app_cache_${dataPath}/financialRecords`, JSON.stringify(parsedItems));
+                    } catch {}
+
+                    if (!quotaExhausted) {
+                      try {
+                        for (let i = 0; i < parsedItems.length; i += 400) {
+                          const chunk = parsedItems.slice(i, i + 400);
+                          const batch = writeBatch(db);
+                          chunk.forEach((item) => {
+                            const id = generateDeterministicId(item, 'financialRecords');
+                            const docRef = doc(db, `${dataPath}/financialRecords`, id);
+                            batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+                          });
+                          await batch.commit();
+                        }
+                      } catch (err: any) {
+                        if (err?.message?.includes('Quota') || err?.message?.includes('resource-exhausted')) {
+                          localStorage.setItem('firestore_quota_exceeded', 'true');
+                          localStorage.setItem('firestore_quota_date', new Date().toDateString());
+                        }
+                      }
                     }
                     console.log(`Imported ${parsedItems.length} financial records successfully.`);
                   }
@@ -1256,13 +1260,15 @@ export default function App() {
 
         // 3. Clear and re-import bankTransactions from all months (May, July, August, November)
         try {
-          const bankSnap = await getDocs(collection(db, `${dataPath}/bankTransactions`));
-          if (!bankSnap.empty) {
-            for (let i = 0; i < bankSnap.docs.length; i += 500) {
-              const chunk = bankSnap.docs.slice(i, i + 500);
-              const batch = writeBatch(db);
-              chunk.forEach(d => batch.delete(d.ref));
-              await batch.commit();
+          if (!quotaExhausted) {
+            const bankSnap = await getDocs(collection(db, `${dataPath}/bankTransactions`));
+            if (!bankSnap.empty) {
+              for (let i = 0; i < bankSnap.docs.length; i += 500) {
+                const chunk = bankSnap.docs.slice(i, i + 500);
+                const batch = writeBatch(db);
+                chunk.forEach(d => batch.delete(d.ref));
+                await batch.commit();
+              }
             }
           }
 
@@ -1277,6 +1283,7 @@ export default function App() {
             if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return;
             
             const item = {
+              id: 'bank_' + Math.random().toString(36).substring(2, 9),
               data,
               descricao: descricao.trim(),
               categoria: 'Outros',
@@ -1351,15 +1358,29 @@ export default function App() {
           } catch (e) { console.warn('November bank error:', e); }
 
           if (allParsedBankItems.length > 0) {
-            for (let i = 0; i < allParsedBankItems.length; i += 400) {
-              const chunk = allParsedBankItems.slice(i, i + 400);
-              const batch = writeBatch(db);
-              chunk.forEach((item) => {
-                const id = generateDeterministicId(item, 'bankTransactions');
-                const docRef = doc(db, `${dataPath}/bankTransactions`, id);
-                batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
-              });
-              await batch.commit();
+            setBankData(allParsedBankItems);
+            try {
+              localStorage.setItem(`app_cache_${dataPath}/bankTransactions`, JSON.stringify(allParsedBankItems));
+            } catch {}
+
+            if (!quotaExhausted) {
+              try {
+                for (let i = 0; i < allParsedBankItems.length; i += 400) {
+                  const chunk = allParsedBankItems.slice(i, i + 400);
+                  const batch = writeBatch(db);
+                  chunk.forEach((item) => {
+                    const id = generateDeterministicId(item, 'bankTransactions');
+                    const docRef = doc(db, `${dataPath}/bankTransactions`, id);
+                    batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+                  });
+                  await batch.commit();
+                }
+              } catch (err: any) {
+                if (err?.message?.includes('Quota') || err?.message?.includes('resource-exhausted')) {
+                  localStorage.setItem('firestore_quota_exceeded', 'true');
+                  localStorage.setItem('firestore_quota_date', new Date().toDateString());
+                }
+              }
             }
             console.log(`Imported ${allParsedBankItems.length} multi-month bank transactions successfully.`);
           }
@@ -2091,12 +2112,14 @@ export default function App() {
   }, [availableMonths]);
 
   // Derived Stats
-  const filteredSales = useMemo(() => 
-    salesData.filter(s => selectedMonths.includes(s.mes)), 
-  [salesData, selectedMonths]);
+  const filteredSales = useMemo(() => {
+    if (selectedMonths.length === 0) return salesData;
+    return salesData.filter(s => selectedMonths.includes(s.mes));
+  }, [salesData, selectedMonths]);
 
-  const filteredPurchases = useMemo(() => 
-    purchasesData.filter(p => {
+  const filteredPurchases = useMemo(() => {
+    if (selectedMonths.length === 0) return purchasesData;
+    return purchasesData.filter(p => {
       // Prioritize explicit 'mes' field if created by new logic
       if ('mes' in p && p.mes) return selectedMonths.includes(p.mes as string);
       
@@ -2105,8 +2128,8 @@ export default function App() {
       if (selectedMonths.includes(p.data)) return true;
       const normalized = normalizeMonth(p.data);
       return normalized && selectedMonths.includes(normalized);
-    }), 
-  [purchasesData, selectedMonths]);
+    });
+  }, [purchasesData, selectedMonths]);
 
   const filteredBankGeneral = useMemo(() => 
     bankData.filter(b => {
@@ -2126,9 +2149,10 @@ export default function App() {
     }), 
   [bankData, selectedMonthsCashflow]);
 
-  const filteredFinancial = useMemo(() => 
-    financialData.filter(f => !f.mes || selectedMonths.includes(f.mes)), 
-  [financialData, selectedMonths]);
+  const filteredFinancial = useMemo(() => {
+    if (selectedMonths.length === 0) return financialData;
+    return financialData.filter(f => !f.mes || selectedMonths.includes(f.mes));
+  }, [financialData, selectedMonths]);
 
   const filteredWaste = useMemo(() => {
     if (selectedMonths.length === 0) return wasteData;
