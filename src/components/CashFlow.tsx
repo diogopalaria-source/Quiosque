@@ -893,7 +893,7 @@ export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], sales 
       </div>
 
       {activeTab === 'revenue' && (
-        <RevenueAnalysis financial={filteredFinancialRecords} bank={filteredBank} sales={sales} selectedMonths={selectedMonths} userId={dataPath} />
+        <RevenueAnalysis financial={financial} bank={bank} sales={sales} selectedMonths={selectedMonths} userId={dataPath} />
       )}
 
       {activeTab === ('multilevel' as any) && (

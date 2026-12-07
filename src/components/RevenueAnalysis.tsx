@@ -254,10 +254,6 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
     // 1. Process Received from Bank Transactions (Extrato)
     bank.filter(b => (b.tipo || '').toLowerCase() === 'entrada').forEach(b => {
-      if (selectedMonths && selectedMonths.length > 0 && b.data) {
-        if (!matchesSelectedMonth(b.data)) return;
-      }
-
       const mes = normalizeMonthStr(b.data) || monthsList[0] || '11/2026';
       const val = Number(b.valor) || 0;
 
@@ -287,10 +283,6 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
     recordsToProcess.forEach(item => {
       const mesRaw = (item as any).mes || '';
-      if (selectedMonths && selectedMonths.length > 0 && mesRaw) {
-        if (!matchesSelectedMonth(mesRaw)) return;
-      }
-
       const text = `${(item as any).classificacao || (item as any).categoria || ''} ${(item as any).detalhes || (item as any).nome || ''} ${(item as any).observacoes || (item as any).origem || ''}`;
       const lowerText = text.toLowerCase();
       if (lowerText.includes('dinheiro') || lowerText.includes('espécie') || lowerText.includes('especie')) return;
@@ -352,7 +344,7 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
       main: Object.values(map).filter(item => item.sold > 0 || item.received > 0),
       subVouchers: Object.values(subVoucherMap)
     };
-  }, [sales, financial, bank, selectedMonths, monthsList, overrides]);
+  }, [sales, financial, bank, monthsList, overrides]);
 
   // Grand totals
   const totals = useMemo(() => {
@@ -395,7 +387,6 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
   const bankReceiptsList = useMemo(() => {
     return bank.filter(b => {
       if ((b.tipo || '').toLowerCase() !== 'entrada') return false;
-      if (!matchesSelectedMonth(b.data)) return false;
       if (selectedCategoryFilter === 'todos') return true;
 
       const catKey = classifyBankEntry(b);
@@ -409,7 +400,7 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
       return catName === selectedCategoryFilter;
     });
-  }, [bank, selectedMonths, selectedCategoryFilter, overrides]);
+  }, [bank, selectedCategoryFilter, overrides]);
 
   return (
     <div className="space-y-8 animate-fade-in pb-24">
