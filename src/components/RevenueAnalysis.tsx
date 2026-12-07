@@ -215,6 +215,11 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
     return 'outros';
   };
 
+  const activeMonths = useMemo(() => {
+    if (!selectedMonths || selectedMonths.length === 0) return monthsList;
+    return monthsList.filter(m => matchesSelectedMonth(m));
+  }, [monthsList, selectedMonths]);
+
   // Process channel data
   const channelData = useMemo(() => {
     const map: Record<string, ChannelSummary> = {};
@@ -254,6 +259,10 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
     // 1. Process Received from Bank Transactions (Extrato)
     bank.filter(b => (b.tipo || '').toLowerCase() === 'entrada').forEach(b => {
+      if (selectedMonths && selectedMonths.length > 0 && b.data) {
+        if (!matchesSelectedMonth(b.data)) return;
+      }
+
       const mes = normalizeMonthStr(b.data) || monthsList[0] || '11/2026';
       const val = Number(b.valor) || 0;
 
@@ -283,6 +292,10 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
     recordsToProcess.forEach(item => {
       const mesRaw = (item as any).mes || '';
+      if (selectedMonths && selectedMonths.length > 0 && mesRaw) {
+        if (!matchesSelectedMonth(mesRaw)) return;
+      }
+
       const text = `${(item as any).classificacao || (item as any).categoria || ''} ${(item as any).detalhes || (item as any).nome || ''} ${(item as any).observacoes || (item as any).origem || ''}`;
       const lowerText = text.toLowerCase();
       if (lowerText.includes('dinheiro') || lowerText.includes('espécie') || lowerText.includes('especie')) return;
@@ -344,29 +357,29 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
       main: Object.values(map).filter(item => item.sold > 0 || item.received > 0),
       subVouchers: Object.values(subVoucherMap)
     };
-  }, [sales, financial, bank, monthsList, overrides]);
-
-  // Grand totals
-  const totals = useMemo(() => {
-    let totalSold = 0;
-    let totalReceived = 0;
-    channelData.main.forEach(c => {
-      totalSold += c.sold;
-      totalReceived += c.received;
-    });
-    const diff = totalSold - totalReceived;
-    const avgFee = totalSold > 0 && diff > 0 ? (diff / totalSold) * 100 : 0;
-    return { totalSold, totalReceived, diff, avgFee };
-  }, [channelData]);
+  }, [sales, financial, bank, selectedMonths, monthsList, overrides]);
 
   const filteredChannels = useMemo(() => {
     if (selectedCategoryFilter === 'todos') return channelData.main;
     return channelData.main.filter(c => c.category === selectedCategoryFilter);
   }, [channelData, selectedCategoryFilter]);
 
-  // Monthly chart data filtered by category
+  // Totals for filtered channels (respects category and period filters)
+  const totals = useMemo(() => {
+    let totalSold = 0;
+    let totalReceived = 0;
+    filteredChannels.forEach(c => {
+      totalSold += c.sold;
+      totalReceived += c.received;
+    });
+    const diff = totalSold - totalReceived;
+    const avgFee = totalSold > 0 && diff > 0 ? (diff / totalSold) * 100 : 0;
+    return { totalSold, totalReceived, diff, avgFee };
+  }, [filteredChannels]);
+
+  // Monthly chart data filtered by activeMonths and filteredChannels
   const monthlyChartData = useMemo(() => {
-    return monthsList.map(m => {
+    return activeMonths.map(m => {
       let sold = 0;
       let received = 0;
       filteredChannels.forEach(c => {
@@ -382,11 +395,14 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
         Taxa: sold > 0 && sold > received ? ((sold - received) / sold) * 100 : 0
       };
     });
-  }, [monthsList, filteredChannels]);
+  }, [activeMonths, filteredChannels]);
 
   const bankReceiptsList = useMemo(() => {
     return bank.filter(b => {
       if ((b.tipo || '').toLowerCase() !== 'entrada') return false;
+      if (selectedMonths && selectedMonths.length > 0 && b.data) {
+        if (!matchesSelectedMonth(b.data)) return false;
+      }
       if (selectedCategoryFilter === 'todos') return true;
 
       const catKey = classifyBankEntry(b);
@@ -400,7 +416,7 @@ export const RevenueAnalysis: React.FC<RevenueAnalysisProps> = ({
 
       return catName === selectedCategoryFilter;
     });
-  }, [bank, selectedCategoryFilter, overrides]);
+  }, [bank, selectedMonths, selectedCategoryFilter, overrides]);
 
   return (
     <div className="space-y-8 animate-fade-in pb-24">

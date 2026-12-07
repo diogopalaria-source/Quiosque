@@ -1161,10 +1161,10 @@ export default function App() {
     applyStockCorrections();
   }, [dataPath, user]);
 
-  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 10)
+  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 13)
   useEffect(() => {
     if (!dataPath || !user) return;
-    const resetKey = 'clean_db_reset_version_v10';
+    const resetKey = 'clean_db_reset_version_v13';
     if (sessionStorage.getItem(resetKey) === 'true') return;
 
     const performCleanResetAndImport = async () => {
@@ -1253,7 +1253,7 @@ export default function App() {
           console.error('Error resetting financialRecords:', e);
         }
 
-        // 3. Clear and re-import bankTransactions from Extrato novembro.txt
+        // 3. Clear and re-import bankTransactions from all months (May, July, August, November)
         try {
           const bankSnap = await getDocs(collection(db, `${dataPath}/bankTransactions`));
           if (!bankSnap.empty) {
@@ -1265,53 +1265,105 @@ export default function App() {
             }
           }
 
-          const resBank = await fetch('/assets/aistudio/Extrato_novembro_4784a0b0.txt');
-          if (resBank.ok) {
-            const textBank = await resBank.text();
-            const lines = textBank.split('\n').map(l => l.trim()).filter(Boolean);
-            if (lines.length > 0) {
-              const occurrences: Record<string, number> = {};
-              const parsedItems = lines.map(line => {
-                const lower = line.toLowerCase();
-                if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return null;
-                const parts = line.split(';').map(p => p.trim()).filter(Boolean);
-                if (parts.length >= 3) {
-                  const rawData = normalizeDayDate(parts[0]);
-                  const rawValor = parts[parts.length - 1];
-                  const descricao = parts.slice(1, parts.length - 1).join('; ');
-                  const valorNum = parseCSVAmount(rawValor);
-                  return {
-                    data: rawData,
-                    descricao,
-                    categoria: 'Outros',
-                    valor: Math.abs(valorNum),
-                    tipo: valorNum >= 0 ? 'Entrada' : 'Saída'
-                  };
-                }
-                return null;
-              }).filter(Boolean).map((item: any) => {
-                const key = `${item.data}_${item.descricao}_${item.valor}_${item.tipo}`.toLowerCase().trim();
-                occurrences[key] = (occurrences[key] || 0) + 1;
-                return { ...item, seq: occurrences[key] };
-              });
+          const allParsedBankItems: any[] = [];
+          const occurrences: Record<string, number> = {};
 
-              if (parsedItems.length > 0) {
-                for (let i = 0; i < parsedItems.length; i += 400) {
-                  const chunk = parsedItems.slice(i, i + 400);
-                  const batch = writeBatch(db);
-                  chunk.forEach((item) => {
-                    const id = generateDeterministicId(item, 'bankTransactions');
-                    const docRef = doc(db, `${dataPath}/bankTransactions`, id);
-                    batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+          const addBankItem = (rawData: string, descricao: string, rawValor: any) => {
+            const data = normalizeDayDate(rawData);
+            const valorNum = parseCSVAmount(String(rawValor));
+            if (!data || valorNum === 0) return;
+            const lower = descricao.toLowerCase();
+            if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return;
+            
+            const item = {
+              data,
+              descricao: descricao.trim(),
+              categoria: 'Outros',
+              valor: Math.abs(valorNum),
+              tipo: valorNum >= 0 ? 'Entrada' : 'Saída'
+            };
+            const key = `${item.data}_${item.descricao}_${item.valor}_${item.tipo}`.toLowerCase().trim();
+            occurrences[key] = (occurrences[key] || 0) + 1;
+            allParsedBankItems.push({ ...item, seq: occurrences[key] });
+          };
+
+          // 1. May 2026
+          try {
+            const resMay = await fetch('/assets/aistudio/extrato_may_2026.csv');
+            if (resMay.ok) {
+              const textMay = await resMay.text();
+              Papa.parse(textMay, {
+                header: true,
+                skipEmptyLines: true,
+                complete: (results) => {
+                  (results.data as any[]).forEach(row => {
+                    addBankItem(row.Data || row.data || '', row['Razão social'] || row.descricao || row.Descricao || '', row.Valor || row.valor || '0');
                   });
-                  await batch.commit();
                 }
-                console.log(`Imported ${parsedItems.length} bank transactions successfully.`);
+              });
+            }
+          } catch (e) { console.warn('May bank error:', e); }
+
+          // 2. July 2026
+          try {
+            const resJuly = await fetch('/assets/aistudio/extrato_july_2026.txt');
+            if (resJuly.ok) {
+              const textJuly = await resJuly.text();
+              const parts = textJuly.split(';').map(p => p.trim());
+              for (let i = 0; i < parts.length - 2; i += 3) {
+                if (/^\d{2}\/\d{2}\/\d{4}$/.test(parts[i])) {
+                  addBankItem(parts[i], parts[i+1], parts[i+2]);
+                }
               }
             }
+          } catch (e) { console.warn('July bank error:', e); }
+
+          // 3. August 2026
+          try {
+            const resAug = await fetch('/assets/aistudio/extrato_august_2026.txt');
+            if (resAug.ok) {
+              const textAug = await resAug.text();
+              const parts = textAug.split(';').map(p => p.trim());
+              for (let i = 0; i < parts.length - 2; i += 3) {
+                if (/^\d{2}\/\d{2}\/\d{4}$/.test(parts[i])) {
+                  addBankItem(parts[i], parts[i+1], parts[i+2]);
+                }
+              }
+            }
+          } catch (e) { console.warn('August bank error:', e); }
+
+          // 4. November 2026
+          try {
+            const resNov = await fetch('/assets/aistudio/extrato_bancario_18406d12.csv');
+            if (resNov.ok) {
+              const textNov = await resNov.text();
+              Papa.parse(textNov, {
+                header: true,
+                skipEmptyLines: true,
+                complete: (results) => {
+                  (results.data as any[]).forEach(row => {
+                    addBankItem(row.data || row.Data || '', row.descricao || row.Descricao || '', row.valor || row.Valor || '0');
+                  });
+                }
+              });
+            }
+          } catch (e) { console.warn('November bank error:', e); }
+
+          if (allParsedBankItems.length > 0) {
+            for (let i = 0; i < allParsedBankItems.length; i += 400) {
+              const chunk = allParsedBankItems.slice(i, i + 400);
+              const batch = writeBatch(db);
+              chunk.forEach((item) => {
+                const id = generateDeterministicId(item, 'bankTransactions');
+                const docRef = doc(db, `${dataPath}/bankTransactions`, id);
+                batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
+              });
+              await batch.commit();
+            }
+            console.log(`Imported ${allParsedBankItems.length} multi-month bank transactions successfully.`);
           }
         } catch (e) {
-          console.error('Error resetting bankTransactions:', e);
+          console.error('Error resetting bankTransactions across months:', e);
         }
 
         sessionStorage.setItem(resetKey, 'true');
