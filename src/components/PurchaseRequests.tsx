@@ -27,7 +27,7 @@ import { logAction } from '../lib/logs';
 import { PurchaseRequest, MACRO_INGREDIENTS, StockItem } from '../types';
 import { cn, formatCurrency, getMacroForProduct, getDataPath, getBasePath, getPurchaseRequestsPath } from '../lib/utils';
 import { format } from 'date-fns';
-import { handleFirestoreError, OperationType, safeAddDoc, safeUpdateDoc } from '../lib/firestoreUtils';
+import { handleFirestoreError, OperationType, fastAddDoc, fastUpdateDoc } from '../lib/firestoreUtils';
 import { purchaseRequestsStore } from '../lib/purchaseRequestsStore';
 import { Search } from 'lucide-react';
 import { isCakeProduction, CAKE_PRODUCTION_NAMES, PREDEFINED_STOCK_ITEMS } from '../data/kioskStockList';
@@ -345,7 +345,7 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
     }
   };
 
-  // Enviar bolo produzido da coluna da esquerda direto para o estoque
+  // Enviar bolo produzido da coluna da esquerda direto para o estoque (imediato)
   const handleCompleteCakeProduction = async () => {
     if (!cakeProductionModal.request || !cakeProductionModal.quantidadeProduzida) return;
     const qtd = parseInt(cakeProductionModal.quantidadeProduzida, 10);
@@ -362,49 +362,7 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
       const responsavel = cakeProductionModal.responsavel.trim() || 'Atendente';
       const nowIso = new Date().toISOString();
 
-      // 1. Atualizar ou criar o estoque do bolo
-      const stockColRef = collection(db, getDataPath('stock'));
-      const qry = query(stockColRef, where('produto', '==', req.produto));
-      const snap = await getDocs(qry);
-
-      if (!snap.empty) {
-        const stockDoc = snap.docs[0];
-        const currentData = stockDoc.data();
-        const currentTotal = Number(currentData.estoqueAtual) || 0;
-        const currentQuiosque = Number(currentData.estoqueQuiosque) || 0;
-        const currentDeposito = Number(currentData.estoqueDeposito) || 0;
-
-        const newTotal = currentTotal + qtd;
-        const newQuiosque = destino === 'quiosque' ? currentQuiosque + qtd : currentQuiosque;
-        const newDeposito = destino === 'deposito' ? currentDeposito + qtd : currentDeposito;
-
-        await safeUpdateDoc(stockDoc.ref, {
-          estoqueAtual: newTotal,
-          estoqueQuiosque: newQuiosque,
-          estoqueDeposito: newDeposito,
-          responsavelContagem: responsavel,
-          ...(destino === 'quiosque' ? { dataContagemQuiosque: nowIso } : { dataContagemDeposito: nowIso }),
-          updatedAt: serverTimestamp()
-        });
-      } else {
-        await safeAddDoc(stockColRef, {
-          produto: req.produto,
-          estoqueAtual: qtd,
-          estoqueQuiosque: destino === 'quiosque' ? qtd : 0,
-          estoqueDeposito: destino === 'deposito' ? qtd : 0,
-          estoqueMinimo: 10,
-          unidade: 'un',
-          categoria: 'Gelados & Doces',
-          custoUnitario: req.valorUnitario || 0,
-          valorTotal: qtd * (req.valorUnitario || 0),
-          responsavelContagem: responsavel,
-          userId: getBasePath(),
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
-        });
-      }
-
-      // 2. Atualizar o pedido para 'recebido'
+      // 1. Atualizar o pedido para 'recebido' imediatamente (non-blocking)
       if (req.id) {
         const updateCakePayload = {
           status: 'recebido' as const,
@@ -418,19 +376,57 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
         await purchaseRequestsStore.updateRequest(req.id, updateCakePayload);
       }
 
-      // 3. Registrar Log de Auditoria
-      await logAction(
+      // 2. Atualizar ou criar o estoque do bolo imediatamente usando cache local + gravação não-bloqueante
+      const stockColRef = collection(db, getDataPath('stock'));
+      const existingStock = stockData.find(s => (s.produto || '').toLowerCase().trim() === (req.produto || '').toLowerCase().trim());
+
+      if (existingStock?.id) {
+        const currentTotal = Number(existingStock.estoqueAtual) || 0;
+        const currentQuiosque = Number(existingStock.estoqueQuiosque) || 0;
+        const currentDeposito = Number(existingStock.estoqueDeposito) || 0;
+
+        const newTotal = currentTotal + qtd;
+        const newQuiosque = destino === 'quiosque' ? currentQuiosque + qtd : currentQuiosque;
+        const newDeposito = destino === 'deposito' ? currentDeposito + qtd : currentDeposito;
+
+        const stockUpdate = {
+          estoqueAtual: newTotal,
+          estoqueQuiosque: newQuiosque,
+          estoqueDeposito: newDeposito,
+          responsavelContagem: responsavel,
+          ...(destino === 'quiosque' ? { dataContagemQuiosque: nowIso } : { dataContagemDeposito: nowIso }),
+          updatedAt: serverTimestamp()
+        };
+        fastUpdateDoc(doc(db, getDataPath('stock'), existingStock.id), stockUpdate);
+        window.dispatchEvent(new CustomEvent('stock-updated', { detail: [{ ...existingStock, ...stockUpdate, id: existingStock.id }] }));
+      } else {
+        const newStockPayload = {
+          produto: req.produto,
+          estoqueAtual: qtd,
+          estoqueQuiosque: destino === 'quiosque' ? qtd : 0,
+          estoqueDeposito: destino === 'deposito' ? qtd : 0,
+          estoqueMinimo: 10,
+          unidade: 'un',
+          categoria: 'Gelados & Doces',
+          custoUnitario: req.valorUnitario || 0,
+          valorTotal: qtd * (req.valorUnitario || 0),
+          responsavelContagem: responsavel,
+          userId: getBasePath(),
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp()
+        };
+        const newStockRef = fastAddDoc(stockColRef, newStockPayload);
+        window.dispatchEvent(new CustomEvent('stock-updated', { detail: [{ ...newStockPayload, id: newStockRef.id }] }));
+      }
+
+      // 3. Log não-bloqueante
+      void logAction(
         'Criação',
         'Produção de Bolo',
         `Produção concluída: ${qtd} un de "${req.produto}" enviadas direto para o ${destino === 'quiosque' ? 'Quiosque' : 'Estoque'} por ${responsavel}.`,
         'stock',
         req.id || 'cake_production',
-        {
-          produto: req.produto,
-          quantidadeProduzida: qtd,
-          destino: destino,
-          responsavel: responsavel
-        },
+        { produto: req.produto, quantidadeProduzida: qtd, destino, responsavel },
         responsavel
       );
 
@@ -459,13 +455,12 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
         dataRecebimento: format(new Date(), 'yyyy-MM-dd')
       };
       await purchaseRequestsStore.updateRequest(req.id, updatedReqPayload);
-      await logAction('Edição', 'Pedido Compra', `Confirmou recebimento de "${req.produto}"`, 'purchaseRequests', req.id, { ...req, ...updatedReqPayload });
+      void logAction('Edição', 'Pedido Compra', `Confirmou recebimento de "${req.produto}"`, 'purchaseRequests', req.id, { ...req, ...updatedReqPayload });
 
       const qtyToAdd = req.quantidadeNumerica || Number(req.quantidade?.split(' ')[0]) || 0;
       const isDesconsiderado = req.naoConsiderarEstoque === true || req.categoriaEstoque === 'Desconsiderar';
       
       if (qtyToAdd > 0) {
-        // Safe robust mapping of the product name or selected category to the standard MACRO_INGREDIENTS list
         const stockProductName = isDesconsiderado 
           ? (req.produto || 'Desconsiderado') 
           : (req.categoriaEstoque && req.categoriaEstoque !== 'Desconsiderar' 
@@ -489,27 +484,24 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
         }
 
         const pathPurchases = getDataPath('purchases');
-        const purchaseDocRef = await safeAddDoc(collection(db, pathPurchases), purchaseRecord);
-        await logAction('Criação', 'Lançamento Manual', `Compra registrada por recebimento de "${stockProductName}"`, 'purchases', purchaseDocRef.id, purchaseRecord);
+        const purchaseDocRef = fastAddDoc(collection(db, pathPurchases), purchaseRecord);
+        void logAction('Criação', 'Lançamento Manual', `Compra registrada por recebimento de "${stockProductName}"`, 'purchases', purchaseDocRef.id, purchaseRecord);
 
-        // ONLY update stock if not desconsiderado
         if (!isDesconsiderado) {
           const stockRef = collection(db, getDataPath('stock'));
-          const qry = query(stockRef, where('produto', '==', stockProductName));
-          const querySnapshot = await getDocs(qry);
+          const existingStock = stockData.find(s => (s.produto || '').toLowerCase().trim() === (stockProductName || '').toLowerCase().trim());
 
-          if (!querySnapshot.empty) {
-            const stockDoc = querySnapshot.docs[0];
-            const currentData = stockDoc.data();
-            const newQty = (Number(currentData.estoqueAtual) || 0) + qtyToAdd;
-            const unitPrice = req.valorUnitario || Number(currentData.custoUnitario) || 0;
-            
-            await safeUpdateDoc(stockDoc.ref, {
+          if (existingStock?.id) {
+            const newQty = (Number(existingStock.estoqueAtual) || 0) + qtyToAdd;
+            const unitPrice = req.valorUnitario || Number(existingStock.custoUnitario) || 0;
+            const stockUpdate = {
               estoqueAtual: newQty,
               custoUnitario: unitPrice,
               valorTotal: newQty * unitPrice
-            });
-            await logAction('Edição', 'Ajuste Estoque', `Estoque de "${stockProductName}" aumentado por recebimento (Nova Qtd: ${newQty})`, 'stock', stockDoc.id, { ...currentData, estoqueAtual: newQty, custoUnitario: unitPrice });
+            };
+            fastUpdateDoc(doc(db, getDataPath('stock'), existingStock.id), stockUpdate);
+            window.dispatchEvent(new CustomEvent('stock-updated', { detail: [{ ...existingStock, ...stockUpdate, id: existingStock.id }] }));
+            void logAction('Edição', 'Ajuste Estoque', `Estoque de "${stockProductName}" aumentado por recebimento (Nova Qtd: ${newQty})`, 'stock', existingStock.id, { ...existingStock, ...stockUpdate });
           } else {
             const newStockDoc = {
               produto: stockProductName,
@@ -518,8 +510,9 @@ export const PurchaseRequests: React.FC<PurchaseRequestsProps> = ({
               valorTotal: qtyToAdd * (req.valorUnitario || 0),
               userId: userId || getBasePath()
             };
-            const stockDocRef = await safeAddDoc(stockRef, newStockDoc);
-            await logAction('Criação', 'Ajuste Estoque', `Criou item de estoque "${stockProductName}" via recebimento`, 'stock', stockDocRef.id, newStockDoc);
+            const stockDocRef = fastAddDoc(stockRef, newStockDoc);
+            window.dispatchEvent(new CustomEvent('stock-updated', { detail: [{ ...newStockDoc, id: stockDocRef.id }] }));
+            void logAction('Criação', 'Ajuste Estoque', `Criou item de estoque "${stockProductName}" via recebimento`, 'stock', stockDocRef.id, newStockDoc);
           }
         }
       }

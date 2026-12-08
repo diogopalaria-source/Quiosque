@@ -49,7 +49,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { logAction } from '../lib/logs';
-import { safeSetDoc, safeAddDoc, safeUpdateDoc } from '../lib/firestoreUtils';
+import { safeSetDoc, safeAddDoc, safeUpdateDoc, fastDeleteDoc, isQuotaExceeded, isQuotaError, markQuotaExceeded } from '../lib/firestoreUtils';
 import { StockItem, PurchaseRequest } from '../types';
 import { cn, formatCurrency, getDataPath, getBasePath } from '../lib/utils';
 import { purchaseRequestsStore } from '../lib/purchaseRequestsStore';
@@ -163,6 +163,26 @@ export const StockCounting: React.FC<StockCountingProps> = ({
   const [stockStaffList, setStockStaffList] = useState<string[]>(['Ariane', 'Barbara', 'Breno', 'Diogo', 'Free Lancer', 'Nathan', 'Alicia']);
 
   useEffect(() => {
+    const configCacheKey = `app_cache_stockCountConfig_${getDataPath('stockCountConfig')}`;
+    try {
+      const cached = localStorage.getItem(configCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) setStockItems(parsed);
+      }
+    } catch {}
+
+    const staffCacheKey = `app_cache_stock_staff_${getDataPath('systemStaff')}`;
+    try {
+      const cachedStaff = localStorage.getItem(staffCacheKey);
+      if (cachedStaff) {
+        const parsed = JSON.parse(cachedStaff);
+        if (Array.isArray(parsed) && parsed.length > 0) setStockStaffList(parsed);
+      }
+    } catch {}
+
+    if (isQuotaExceeded()) return;
+
     const fetchStockConfig = async () => {
       try {
         const q = query(collection(db, getDataPath('stockCountConfig')));
@@ -175,31 +195,36 @@ export const StockCounting: React.FC<StockCountingProps> = ({
         }
 
         if (loaded.length === 0) {
-          const batch = writeBatch(db);
-          PREDEFINED_STOCK_ITEMS.forEach(item => {
-            const ref = doc(db, getDataPath('stockCountConfig'), item.id);
-            batch.set(ref, item);
-          });
-          await batch.commit();
           setStockItems(PREDEFINED_STOCK_ITEMS);
+          // Somente admin realiza o seed inicial para nunca consumir cota/tempo do atendente
+          if (isAdmin) {
+            const batch = writeBatch(db);
+            PREDEFINED_STOCK_ITEMS.forEach(item => {
+              const ref = doc(db, getDataPath('stockCountConfig'), item.id);
+              batch.set(ref, item);
+            });
+            void batch.commit().catch(() => {});
+          }
         } else {
           const existingIds = new Set(loaded.map(i => i.id));
           const missingDefaults = PREDEFINED_STOCK_ITEMS.filter(p => !existingIds.has(p.id));
           if (missingDefaults.length > 0) {
-            const batch = writeBatch(db);
-            missingDefaults.forEach(item => {
-              const ref = doc(db, getDataPath('stockCountConfig'), item.id);
-              batch.set(ref, item);
-              loaded.push(item);
-            });
-            await batch.commit();
+            missingDefaults.forEach(item => loaded.push(item));
+            if (isAdmin) {
+              const batch = writeBatch(db);
+              missingDefaults.forEach(item => {
+                const ref = doc(db, getDataPath('stockCountConfig'), item.id);
+                batch.set(ref, item);
+              });
+              void batch.commit().catch(() => {});
+            }
           }
           loaded.sort((a, b) => a.produto.localeCompare(b.produto, 'pt-BR', { sensitivity: 'base' }));
           setStockItems(loaded);
+          try { localStorage.setItem(configCacheKey, JSON.stringify(loaded)); } catch {}
         }
       } catch (err) {
-        console.error('Error fetching stock config:', err);
-        setStockItems(PREDEFINED_STOCK_ITEMS);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
     fetchStockConfig();
@@ -217,15 +242,17 @@ export const StockCounting: React.FC<StockCountingProps> = ({
             }
           });
           if (names.length > 0) {
-            setStockStaffList(names.sort((a, b) => a.localeCompare(b, 'pt-BR')));
+            const sorted = names.sort((a, b) => a.localeCompare(b, 'pt-BR'));
+            setStockStaffList(sorted);
+            try { localStorage.setItem(staffCacheKey, JSON.stringify(sorted)); } catch {}
           }
         }
       } catch (err) {
-        console.error('Error fetching stock staff:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
     fetchStockStaff();
-  }, []);
+  }, [isAdmin]);
 
   const categoriesList = useMemo(() => {
     const cats = new Set<string>();
@@ -359,6 +386,17 @@ export const StockCounting: React.FC<StockCountingProps> = ({
   const [editingMinVal, setEditingMinVal] = useState<string>('');
 
   useEffect(() => {
+    const cacheKey = `app_cache_stockMinOverrides_${getDataPath('stockMinimumOverrides')}`;
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (parsed && typeof parsed === 'object') setMinimoOverrides(parsed);
+      }
+    } catch {}
+
+    if (isQuotaExceeded()) return;
+
     const fetchMinimoOverrides = async () => {
       try {
         const q = query(collection(db, getDataPath('stockMinimumOverrides')));
@@ -368,8 +406,9 @@ export const StockCounting: React.FC<StockCountingProps> = ({
           map[d.id] = d.data().minimo;
         });
         setMinimoOverrides(map);
+        try { localStorage.setItem(cacheKey, JSON.stringify(map)); } catch {}
       } catch (err) {
-        console.error('Error fetching minimum overrides:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
     fetchMinimoOverrides();
@@ -608,35 +647,13 @@ export const StockCounting: React.FC<StockCountingProps> = ({
     return ['all', ...sorted];
   }, [availableItemsForLocation, activeLocation]);
 
-  // Carregar contagens existentes (inicialização com rascunho local e em nuvem)
+  // Carregar contagens existentes (inicialização instantânea do rascunho local + merge em segundo plano da nuvem)
   useEffect(() => {
-    const loadDrafts = async () => {
-      const draftKey = activeLocation === 'quiosque' ? LOCAL_STORAGE_DRAFT_QUIOSQUE : LOCAL_STORAGE_DRAFT_DEPOSITO;
-      const savedDraft = localStorage.getItem(draftKey);
-      let draftParsed: Record<string, ItemLocalCount> = {};
-      if (savedDraft) {
-        try {
-          draftParsed = JSON.parse(savedDraft);
-        } catch {}
-      }
+    let cancelled = false;
+    const draftKey = activeLocation === 'quiosque' ? LOCAL_STORAGE_DRAFT_QUIOSQUE : LOCAL_STORAGE_DRAFT_DEPOSITO;
 
-      // Tentar carregar rascunho compartilhado da nuvem (permite continuar em outro celular/dispositivo)
-      try {
-        const cloudRef = doc(db, getDataPath('stockDrafts'), activeLocation);
-        const cloudSnap = await getDoc(cloudRef);
-        if (cloudSnap.exists()) {
-          const cloudData = cloudSnap.data();
-          if (cloudData && cloudData.counts) {
-            draftParsed = { ...draftParsed, ...cloudData.counts };
-            localStorage.setItem(draftKey, JSON.stringify(draftParsed));
-          }
-        }
-      } catch (err) {
-        console.warn('Could not load cloud stock draft:', err);
-      }
-
+    const buildCountsMap = (draftParsed: Record<string, ItemLocalCount>) => {
       const initial: Record<string, ItemLocalCount> = {};
-
       stockItems.forEach(def => {
         const matchDb = stockData.find(s => 
           s.produto.toLowerCase().trim() === def.produto.toLowerCase().trim() ||
@@ -681,13 +698,61 @@ export const StockCounting: React.FC<StockCountingProps> = ({
           };
         }
       });
-
-      setCounts(initial);
+      return initial;
     };
-    loadDrafts();
+
+    // 1. Renderização imediata a partir do rascunho local (sem travar aguardando rede)
+    const savedDraft = localStorage.getItem(draftKey);
+    let draftParsed: Record<string, ItemLocalCount> = {};
+    if (savedDraft) {
+      try {
+        draftParsed = JSON.parse(savedDraft);
+      } catch {}
+    }
+    setCounts(buildCountsMap(draftParsed));
+
+    // 2. Merge silencioso em segundo plano com rascunho na nuvem (se cota permitir)
+    if (!isQuotaExceeded()) {
+      const loadCloudDraft = async () => {
+        try {
+          const cloudRef = doc(db, getDataPath('stockDrafts'), activeLocation);
+          const cloudSnap = await getDoc(cloudRef);
+          if (!cancelled && cloudSnap.exists()) {
+            const cloudData = cloudSnap.data();
+            if (cloudData && cloudData.counts && Object.keys(cloudData.counts).length > 0) {
+              const merged = { ...draftParsed, ...cloudData.counts };
+              try { localStorage.setItem(draftKey, JSON.stringify(merged)); } catch {}
+              setCounts(prev => {
+                // Preserva edições feitas pelo atendente enquanto o cloudSnap carregava
+                const next = buildCountsMap(merged);
+                Object.keys(prev).forEach(k => {
+                  if (prev[k]?.modificado && !draftParsed[k]?.modificado) {
+                    next[k] = prev[k];
+                  }
+                });
+                return next;
+              });
+            }
+          }
+        } catch (err) {
+          if (isQuotaError(err)) markQuotaExceeded();
+        }
+      };
+      void loadCloudDraft();
+    }
+
+    return () => { cancelled = true; };
   }, [activeLocation]); // Depend only on activeLocation so stockData updates don't reset in-progress counts
 
-  // Salvar rascunho local e na nuvem toda vez que mudar
+  // Debounce timer para sincronização de rascunho na nuvem (evita dezenas de escritas no Firestore a cada clique)
+  const draftSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    return () => {
+      if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
+    };
+  }, []);
+
+  // Salvar rascunho local instantaneamente e sincronizar nuvem com debounce de 5s
   const updateCountItem = (id: string, updater: (prev: ItemLocalCount) => ItemLocalCount) => {
     setCounts(prev => {
       const current = prev[id] || { quantidade: 0, temAberto: false, caixasFechadas: 0, avulsos: 0, modificado: false };
@@ -699,20 +764,24 @@ export const StockCounting: React.FC<StockCountingProps> = ({
         localStorage.setItem(draftKey, JSON.stringify(next));
       } catch {}
 
-      // Sincronizar rascunho com a nuvem (Firestore) em background de forma limpa (sem undefined)
-      try {
-        const cleanCounts: Record<string, any> = {};
-        Object.keys(next).forEach(k => {
-          const item = next[k];
-          cleanCounts[k] = JSON.parse(JSON.stringify(item, (_key, value) => value === undefined ? null : value));
-        });
-
-        setDoc(doc(db, getDataPath('stockDrafts'), activeLocation), {
-          counts: cleanCounts,
-          updatedAt: serverTimestamp()
-        }, { merge: true }).catch(err => console.warn('Error syncing draft to cloud:', err));
-      } catch (e) {
-        console.warn('Error serializing draft:', e);
+      if (!isQuotaExceeded()) {
+        if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
+        const locSnapshot = activeLocation;
+        draftSyncTimerRef.current = setTimeout(() => {
+          try {
+            const cleanCounts: Record<string, any> = {};
+            Object.keys(next).forEach(k => {
+              const item = next[k];
+              cleanCounts[k] = JSON.parse(JSON.stringify(item, (_key, value) => value === undefined ? null : value));
+            });
+            void setDoc(doc(db, getDataPath('stockDrafts'), locSnapshot), {
+              counts: cleanCounts,
+              updatedAt: serverTimestamp()
+            }, { merge: true }).catch((err) => {
+              if (isQuotaError(err)) markQuotaExceeded();
+            });
+          } catch {}
+        }, 5000);
       }
 
       return next;
@@ -993,14 +1062,13 @@ export const StockCounting: React.FC<StockCountingProps> = ({
       const nowDateBr = now.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });
       const nowTimestamp = now.getTime();
 
-      const batch = writeBatch(db);
       const purchaseRequestsToCreate: any[] = [];
       let cakesProductionCount = 0;
       let regularOrdersCount = 0;
       let itemsUpdatedCount = 0;
 
-      // Buscar pedidos de compra ativos (pendentes e comprados) via store dedicada para evitar duplicados e proteger pedidos manuais
-      const latestRequests = await purchaseRequestsStore.forceRefresh();
+      // Usa snapshot instantâneo da store (sem travar aguardando getDocs remoto!)
+      const latestRequests = purchaseRequestsStore.getSnapshot();
       const existingPendingMap = new Map<string, { id: string; isManual: boolean }>();
       const existingBoughtSet = new Set<string>();
       latestRequests.forEach(reqItem => {
@@ -1014,6 +1082,9 @@ export const StockCounting: React.FC<StockCountingProps> = ({
           existingPendingMap.set(prod, { id: reqItem.id, isManual });
         }
       });
+
+      const localStockUpdates: StockItem[] = [];
+      const stockWriteOps: Array<{ ref: any; payload: any; isUpdate: boolean }> = [];
 
       for (const def of availableItemsForLocation) {
         const c = counts[def.id];
@@ -1063,11 +1134,12 @@ export const StockCounting: React.FC<StockCountingProps> = ({
             updatePayload.dataContagemDeposito = nowIso;
           }
 
-          batch.update(itemRef, updatePayload);
+          stockWriteOps.push({ ref: itemRef, payload: updatePayload, isUpdate: true });
+          localStockUpdates.push({ ...existingItem, ...updatePayload, id: existingItem.id });
           itemsUpdatedCount++;
         } else {
           const newDocRef = doc(collection(db, getDataPath('stock')));
-          batch.set(newDocRef, {
+          const newStockPayload: any = {
             produto: def.produto,
             estoqueAtual: totalEstoque,
             estoqueQuiosque: currentQuiosque,
@@ -1085,14 +1157,15 @@ export const StockCounting: React.FC<StockCountingProps> = ({
             dataContagemDeposito: activeLocation === 'deposito' ? nowIso : null,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp()
-          });
+          };
+          stockWriteOps.push({ ref: newDocRef, payload: newStockPayload, isUpdate: false });
+          localStockUpdates.push({ ...newStockPayload, id: newDocRef.id });
           itemsUpdatedCount++;
         }
 
         // =========================================================================
         // REGRAS DE DISPARO DE SOLICITAÇÃO DE COMPRA / PRODUÇÃO
         // =========================================================================
-        // Se estiver salvando o Quiosque, ignorar itens compartilhados com o Estoque/Depósito até que ambos estejam concluídos
         if (activeLocation === 'quiosque' && def.local !== 'quiosque') {
           continue;
         }
@@ -1128,7 +1201,6 @@ export const StockCounting: React.FC<StockCountingProps> = ({
           }
         } else if (def.tipoContagem === 'embalagem_com_aberto') {
           if (effectiveMin <= 1) {
-            // Regra explícita: "para os itens com 0 ou 1 no estoque minimo... na sessão de fechados e aberto, só quando não tiver nenhum fechado, apenas o aberto em uso..."
             if (newLocationQty === 0) {
               precisaPedir = true;
               deficit = 1;
@@ -1142,7 +1214,6 @@ export const StockCounting: React.FC<StockCountingProps> = ({
             }
           }
         } else {
-          // Unidade simples ou Caixa/Avulso
           if (totalEstoque <= effectiveMin) {
             precisaPedir = true;
             deficit = Math.max(1, effectiveMin - totalEstoque);
@@ -1156,12 +1227,10 @@ export const StockCounting: React.FC<StockCountingProps> = ({
           const existingInfo = existingPendingMap.get(normalizedProdName);
 
           if (existingBoughtSet.has(normalizedProdName)) {
-            // Item já foi comprado e está na coluna "Confirmar Recebimento (Chegou)". Não duplicar em "Precisa Comprar".
             continue;
           }
 
           if (existingInfo && existingInfo.isManual) {
-            // Se já existe um pedido manual criado pelo atendente/gestor, NÃO sobrescrever! Preservar intacto.
             continue;
           }
           const existingPendingId = existingInfo?.id;
@@ -1208,99 +1277,23 @@ export const StockCounting: React.FC<StockCountingProps> = ({
         }
       }
 
-      await batch.commit();
-
-      // Save stock count history per item for weekly evolution analysis
-      try {
-        const weekInfo = getStockWeekInfo(new Date());
-        for (const def of stockItems) {
-          const c = counts[def.id];
-          const matchingDb = stockData.find(s => 
-            s.produto.toLowerCase().trim() === def.produto.toLowerCase().trim() ||
-            (s.id && s.id === def.id)
-          );
-          const itemLocal = (def.local || 'ambos').toLowerCase().trim();
-          let quiosqueQty = activeLocation === 'quiosque' && c 
-            ? c.quantidade 
-            : (matchingDb?.estoqueQuiosque ?? 0);
-          let depositoQty = activeLocation === 'deposito' && c 
-            ? c.quantidade 
-            : (matchingDb?.estoqueDeposito ?? 0);
-
-          if (itemLocal === 'quiosque') {
-            depositoQty = 0;
-          } else if (itemLocal === 'deposito' || itemLocal === 'estoque') {
-            quiosqueQty = 0;
-          }
-
-          const temAberto = activeLocation === 'quiosque' && c 
-            ? (c.temAberto ?? false) 
-            : (matchingDb?.temAberto ?? false);
-
-          let totalEstoque = quiosqueQty + depositoQty;
-          if (def.tipoContagem === 'embalagem_com_aberto' && temAberto) {
-            totalEstoque += 1;
-          }
-          if (itemLocal === 'quiosque') {
-            totalEstoque = quiosqueQty + (def.tipoContagem === 'embalagem_com_aberto' && temAberto ? 1 : 0);
-          } else if (itemLocal === 'deposito' || itemLocal === 'estoque') {
-            totalEstoque = depositoQty;
-          }
-
-          const historyDocId = `${def.id}_${weekInfo.weekKey}`;
-          await safeSetDoc(doc(db, getDataPath('stockCountHistory'), historyDocId), {
-            productId: def.id,
-            productName: def.produto,
-            category: def.categoriaQuiosque || def.categoria || 'Geral',
-            tipoContagem: def.tipoContagem,
-            weekKey: weekInfo.weekKey,
-            weekLabel: weekInfo.weekLabel,
-            startDate: weekInfo.startDate,
-            endDate: weekInfo.endDate,
-            quantity: totalEstoque,
-            quiosqueQty: quiosqueQty,
-            depositoQty: depositoQty,
-            temAberto: temAberto,
-            responsavel: responsavelName.trim(),
-            timestamp: serverTimestamp()
-          }, { merge: true });
-        }
-      } catch (err) {
-        console.error('Error saving stock count history:', err);
+      // 1. ATUALIZAÇÃO IMEDIATA NO ESTADO GLOBAL, CACHE LOCAL E PEDIDOS DE COMPRA (< 20ms)
+      if (localStockUpdates.length > 0) {
+        window.dispatchEvent(new CustomEvent('stock-updated', { detail: localStockUpdates }));
       }
 
       if (purchaseRequestsToCreate.length > 0) {
-        for (const req of purchaseRequestsToCreate) {
-          try {
-            const { existingId, ...reqData } = req;
-            if (existingId) {
-              await purchaseRequestsStore.updateRequest(existingId, reqData);
-            } else {
-              await purchaseRequestsStore.createRequest(reqData);
-            }
-          } catch (err) {
-            console.error('Erro ao adicionar pedido de compra / produção:', err);
+        purchaseRequestsToCreate.forEach((req) => {
+          const { existingId, ...reqData } = req;
+          if (existingId) {
+            void purchaseRequestsStore.updateRequest(existingId, reqData);
+          } else {
+            void purchaseRequestsStore.createRequest(reqData);
           }
-        }
+        });
       }
 
-      try {
-        const localNome = activeLocation === 'quiosque' ? 'Quiosque' : 'Estoque / Depósito';
-        await logAction(
-          'Edição',
-          'Ajuste Estoque',
-          `Contagem física realizada no ${localNome} por ${responsavelName.trim()}. ${purchaseRequestsToCreate.length} solicitações geradas (${cakesProductionCount} bolos a produzir, ${regularOrdersCount} compras externas).`,
-          'stock',
-          activeLocation,
-          {
-            local: activeLocation,
-            totalItens: itemsUpdatedCount,
-            pedidosCompraGerados: regularOrdersCount,
-            bolosAProduzir: cakesProductionCount
-          },
-          responsavelName.trim()
-        );
-      } catch {}
+      if (draftSyncTimerRef.current) clearTimeout(draftSyncTimerRef.current);
 
       if (activeLocation === 'quiosque') {
         localStorage.setItem(LOCAL_STORAGE_LAST_COUNT_QUIOSQUE, nowTimestamp.toString());
@@ -1312,17 +1305,108 @@ export const StockCounting: React.FC<StockCountingProps> = ({
         setLastCountDeposito({ dateStr: nowDateBr, timestamp: nowTimestamp });
       }
 
-      try {
-        await deleteDoc(doc(db, getDataPath('stockDrafts'), activeLocation));
-      } catch {}
-
+      // Feedback imediato para o atendente sem aguardar nuvem!
       setLastSavedOrdersCount(regularOrdersCount);
       setLastSavedCakesCount(cakesProductionCount);
       setSaveSuccess(`Contagem do ${activeLocation === 'quiosque' ? 'Quiosque' : 'Estoque'} salva com sucesso!`);
-      
       setTimeout(() => {
         setSaveSuccess(null);
       }, 8000);
+
+      // 2. PERSISTÊNCIA EM LOTE NO FIRESTORE EM SEGUNDO PLANO (1-2 batches ao invés de 100+ requisições sequenciais!)
+      const locSnapshot = activeLocation;
+      const respSnapshot = responsavelName.trim();
+      const countsSnapshot = { ...counts };
+      const stockItemsSnapshot = [...stockItems];
+      const stockDataSnapshot = [...stockData];
+
+      void (async () => {
+        if (isQuotaExceeded()) return;
+        try {
+          // Commit stock updates in chunks of 400
+          for (let i = 0; i < stockWriteOps.length; i += 400) {
+            const chunk = stockWriteOps.slice(i, i + 400);
+            const chunkBatch = writeBatch(db);
+            chunk.forEach(op => {
+              if (op.isUpdate) {
+                chunkBatch.set(op.ref, op.payload, { merge: true });
+              } else {
+                chunkBatch.set(op.ref, op.payload);
+              }
+            });
+            await chunkBatch.commit();
+          }
+
+          // Commit weekly stock count history in chunks of 400 (eliminates 100 sequential writes!)
+          const weekInfo = getStockWeekInfo(new Date());
+          for (let i = 0; i < stockItemsSnapshot.length; i += 400) {
+            const chunk = stockItemsSnapshot.slice(i, i + 400);
+            const histBatch = writeBatch(db);
+            chunk.forEach(def => {
+              const c = countsSnapshot[def.id];
+              const matchingDb = stockDataSnapshot.find(s => 
+                s.produto.toLowerCase().trim() === def.produto.toLowerCase().trim() ||
+                (s.id && s.id === def.id)
+              );
+              const itemLocal = (def.local || 'ambos').toLowerCase().trim();
+              let quiosqueQty = locSnapshot === 'quiosque' && c ? c.quantidade : (matchingDb?.estoqueQuiosque ?? 0);
+              let depositoQty = locSnapshot === 'deposito' && c ? c.quantidade : (matchingDb?.estoqueDeposito ?? 0);
+
+              if (itemLocal === 'quiosque') depositoQty = 0;
+              else if (itemLocal === 'deposito' || itemLocal === 'estoque') quiosqueQty = 0;
+
+              const temAberto = locSnapshot === 'quiosque' && c ? (c.temAberto ?? false) : (matchingDb?.temAberto ?? false);
+              let totalEstoque = quiosqueQty + depositoQty;
+              if (def.tipoContagem === 'embalagem_com_aberto' && temAberto) totalEstoque += 1;
+              if (itemLocal === 'quiosque') totalEstoque = quiosqueQty + (def.tipoContagem === 'embalagem_com_aberto' && temAberto ? 1 : 0);
+              else if (itemLocal === 'deposito' || itemLocal === 'estoque') totalEstoque = depositoQty;
+
+              const historyDocId = `${def.id}_${weekInfo.weekKey}`;
+              histBatch.set(doc(db, getDataPath('stockCountHistory'), historyDocId), {
+                productId: def.id,
+                productName: def.produto,
+                category: def.categoriaQuiosque || def.categoria || 'Geral',
+                tipoContagem: def.tipoContagem,
+                weekKey: weekInfo.weekKey,
+                weekLabel: weekInfo.weekLabel,
+                startDate: weekInfo.startDate,
+                endDate: weekInfo.endDate,
+                quantity: totalEstoque,
+                quiosqueQty,
+                depositoQty,
+                temAberto,
+                responsavel: respSnapshot,
+                timestamp: serverTimestamp()
+              }, { merge: true });
+            });
+            await histBatch.commit();
+          }
+
+          fastDeleteDoc(doc(db, getDataPath('stockDrafts'), locSnapshot));
+
+          const localNome = locSnapshot === 'quiosque' ? 'Quiosque' : 'Estoque / Depósito';
+          void logAction(
+            'Edição',
+            'Ajuste Estoque',
+            `Contagem física realizada no ${localNome} por ${respSnapshot}. ${purchaseRequestsToCreate.length} solicitações geradas (${cakesProductionCount} bolos a produzir, ${regularOrdersCount} compras externas).`,
+            'stock',
+            locSnapshot,
+            {
+              local: locSnapshot,
+              totalItens: itemsUpdatedCount,
+              pedidosCompraGerados: regularOrdersCount,
+              bolosAProduzir: cakesProductionCount
+            },
+            respSnapshot
+          );
+        } catch (bgErr: any) {
+          if (isQuotaError(bgErr)) {
+            markQuotaExceeded();
+          } else {
+            console.warn('[StockCounting] Aviso na sincronização em segundo plano:', bgErr?.message || bgErr);
+          }
+        }
+      })();
 
     } catch (error: any) {
       console.error('Erro ao salvar contagem:', error);

@@ -34,7 +34,6 @@ import { collection, doc, addDoc, updateDoc, deleteDoc, getDocs, query, where } 
 import { db } from '../lib/firebase';
 import { logAction } from '../lib/logs';
 import { MultiLevelAnalysis } from './MultiLevelAnalysis';
-import { RevenueAnalysis } from './RevenueAnalysis';
 
 interface CashFlowProps {
   bank: BankTransaction[];
@@ -45,7 +44,7 @@ interface CashFlowProps {
 }
 
 type ViewMode = 'daily' | 'weekly' | 'monthly';
-type TabMode = 'analysis' | 'revenue' | 'multilevel';
+type TabMode = 'analysis' | 'multilevel';
 type ReconcileSubTab = 'debits' | 'credits' | 'history';
 
 export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], sales = [], dataPath, selectedMonths = [] }) => {
@@ -877,26 +876,10 @@ export const CashFlow: React.FC<CashFlowProps> = ({ bank, financial = [], sales 
             <Layers className="w-4 h-4 text-indigo-500" />
             <span>Análise Multinível (4 Níveis)</span>
           </button>
-          <button
-            onClick={() => setActiveTab('revenue')}
-            className={cn(
-              "px-4 py-2.5 rounded-xl text-xs font-black uppercase tracking-wider transition-all flex items-center gap-2",
-              activeTab === 'revenue' 
-                ? "bg-white text-emerald-600 shadow-md transform scale-102"
-                : "text-slate-500 hover:text-slate-950"
-            )}
-          >
-            <CreditCard className="w-4 h-4 text-emerald-500" />
-            <span>Faturamento & Vouchers</span>
-          </button>
         </div>
       </div>
 
-      {activeTab === 'revenue' && (
-        <RevenueAnalysis financial={financial} bank={bank} sales={sales} selectedMonths={selectedMonths} userId={dataPath} />
-      )}
-
-      {activeTab === ('multilevel' as any) && (
+      {activeTab === 'multilevel' && (
         <MultiLevelAnalysis financial={filteredFinancialRecords} />
       )}
 

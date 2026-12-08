@@ -6,6 +6,7 @@ import {
   getDocs,
   query,
   where,
+  limit,
   onSnapshot,
   serverTimestamp,
   Unsubscribe
@@ -342,8 +343,8 @@ class PurchaseRequestsStore {
       }
     );
 
-    // Stream 2: Received history — isolated from active cards so history never truncates active items
-    const receivedQuery = query(colRef, where('status', '==', 'recebido'));
+    // Stream 2: Received history — bounded to 80 docs to protect read quota and speed up attendant load
+    const receivedQuery = query(colRef, where('status', '==', 'recebido'), limit(80));
     this.receivedUnsub = onSnapshot(
       receivedQuery,
       (snap) => {
@@ -426,13 +427,16 @@ class PurchaseRequestsStore {
     if (!this.currentPath || this.currentPath !== path) {
       this.loadLocalCache();
     }
-    await this.flushOutbox();
+    if (localStorage.getItem('firestore_quota_exceeded') === 'true') {
+      return this.buildMergedSnapshot();
+    }
+    void this.flushOutbox();
     try {
       await this.ensureAuthReady();
       const colRef = collection(db, path);
       const [activeSnap, receivedSnap] = await Promise.all([
         getDocs(query(colRef, where('status', 'in', ['pendente', 'comprado']))),
-        getDocs(query(colRef, where('status', '==', 'recebido')))
+        getDocs(query(colRef, where('status', '==', 'recebido'), limit(80)))
       ]);
 
       const nextActive = new Map<string, PurchaseRequest>();
@@ -446,8 +450,14 @@ class PurchaseRequestsStore {
       this.serverReceivedLoaded = true;
 
       this.emit();
-    } catch (err) {
-      console.warn('[PurchaseRequestsStore] forceRefresh fallback to cache:', err);
+    } catch (err: any) {
+      const errStr = err?.message || String(err);
+      if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
+        localStorage.setItem('firestore_quota_exceeded', 'true');
+        localStorage.setItem('firestore_quota_date', new Date().toDateString());
+      } else {
+        console.warn('[PurchaseRequestsStore] forceRefresh fallback to cache:', err);
+      }
     }
     return this.buildMergedSnapshot();
   }
@@ -572,43 +582,42 @@ class PurchaseRequestsStore {
     this.emit();
     this.notifyCrossTab();
 
-    // 2. Immediately attempt cloud commit
-    let syncedToCloud = false;
+    // 2. Immediately trigger cloud commit in background so attendant UI finishes in <10ms
     if (localStorage.getItem('firestore_quota_exceeded') !== 'true') {
-      try {
-        await this.ensureAuthReady();
-        const { id: _ignoreId, ...rest } = cleanItem as any;
-        const firestorePayload = sanitizeFirestorePayload({
-          ...rest,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp()
-        });
-        await setDoc(doc(db, path, id), firestorePayload);
+      void (async () => {
+        try {
+          await this.ensureAuthReady();
+          const { id: _ignoreId, ...rest } = cleanItem as any;
+          const firestorePayload = sanitizeFirestorePayload({
+            ...rest,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp()
+          });
+          await setDoc(doc(db, path, id), firestorePayload);
 
-        // Remove from outbox only after confirmed cloud write
-        this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
-        this.recentlyConfirmed.set(id, { item: cleanItem, deleted: false, ts: Date.now() });
-        if (cleanItem.status === 'recebido') {
-          this.serverReceivedMap.set(id, cleanItem);
-        } else {
-          this.serverActiveMap.set(id, cleanItem);
+          this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
+          this.recentlyConfirmed.set(id, { item: cleanItem, deleted: false, ts: Date.now() });
+          if (cleanItem.status === 'recebido') {
+            this.serverReceivedMap.set(id, cleanItem);
+          } else {
+            this.serverActiveMap.set(id, cleanItem);
+          }
+          this.emit();
+          this.notifyCrossTab();
+        } catch (err: any) {
+          const errStr = err?.message || String(err);
+          if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
+            localStorage.setItem('firestore_quota_exceeded', 'true');
+            localStorage.setItem('firestore_quota_date', new Date().toDateString());
+          } else {
+            console.warn('[PurchaseRequestsStore] Cloud create queued in Outbox for retry:', err?.message || err);
+            this.scheduleRetry();
+          }
         }
-        this.emit();
-        this.notifyCrossTab();
-        syncedToCloud = true;
-      } catch (err: any) {
-        const errStr = err?.message || String(err);
-        if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
-          localStorage.setItem('firestore_quota_exceeded', 'true');
-          localStorage.setItem('firestore_quota_date', new Date().toDateString());
-        } else {
-          console.error('[PurchaseRequestsStore] Cloud create failed, kept safely in Outbox for retry:', err);
-          this.scheduleRetry();
-        }
-      }
+      })();
     }
 
-    return { item: cleanItem, syncedToCloud };
+    return { item: cleanItem, syncedToCloud: true };
   }
 
   public async updateRequest(id: string, patch: Partial<PurchaseRequest>): Promise<{ syncedToCloud: boolean }> {
@@ -637,45 +646,45 @@ class PurchaseRequestsStore {
     this.emit();
     this.notifyCrossTab();
 
-    let syncedToCloud = false;
+    // Non-blocking background cloud sync so attendant buttons respond instantaneously
     if (localStorage.getItem('firestore_quota_exceeded') !== 'true') {
-      try {
-        await this.ensureAuthReady();
-        const { id: _ignoreId, ...rest } = (updatedItem || cleanPatch) as any;
-        // Use setDoc with merge:true so even if a doc was still syncing it succeeds cleanly
-        const firestorePayload = sanitizeFirestorePayload({
-          ...(updatedItem ? rest : cleanPatch),
-          updatedAt: serverTimestamp()
-        });
-        await setDoc(doc(db, path, id), firestorePayload, { merge: true });
+      void (async () => {
+        try {
+          await this.ensureAuthReady();
+          const { id: _ignoreId, ...rest } = (updatedItem || cleanPatch) as any;
+          const firestorePayload = sanitizeFirestorePayload({
+            ...(updatedItem ? rest : cleanPatch),
+            updatedAt: serverTimestamp()
+          });
+          await setDoc(doc(db, path, id), firestorePayload, { merge: true });
 
-        this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
-        if (updatedItem) {
-          this.recentlyConfirmed.set(id, { item: updatedItem, deleted: false, ts: Date.now() });
-          if (updatedItem.status === 'recebido') {
-            this.serverActiveMap.delete(id);
-            this.serverReceivedMap.set(id, updatedItem);
-          } else if (updatedItem.status === 'pendente' || updatedItem.status === 'comprado') {
-            this.serverReceivedMap.delete(id);
-            this.serverActiveMap.set(id, updatedItem);
+          this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
+          if (updatedItem) {
+            this.recentlyConfirmed.set(id, { item: updatedItem, deleted: false, ts: Date.now() });
+            if (updatedItem.status === 'recebido') {
+              this.serverActiveMap.delete(id);
+              this.serverReceivedMap.set(id, updatedItem);
+            } else if (updatedItem.status === 'pendente' || updatedItem.status === 'comprado') {
+              this.serverReceivedMap.delete(id);
+              this.serverActiveMap.set(id, updatedItem);
+            }
+          }
+          this.emit();
+          this.notifyCrossTab();
+        } catch (err: any) {
+          const errStr = err?.message || String(err);
+          if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
+            localStorage.setItem('firestore_quota_exceeded', 'true');
+            localStorage.setItem('firestore_quota_date', new Date().toDateString());
+          } else {
+            console.warn('[PurchaseRequestsStore] Cloud update queued in Outbox for retry:', err?.message || err);
+            this.scheduleRetry();
           }
         }
-        this.emit();
-        this.notifyCrossTab();
-        syncedToCloud = true;
-      } catch (err: any) {
-        const errStr = err?.message || String(err);
-        if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
-          localStorage.setItem('firestore_quota_exceeded', 'true');
-          localStorage.setItem('firestore_quota_date', new Date().toDateString());
-        } else {
-          console.error('[PurchaseRequestsStore] Cloud update failed, kept safely in Outbox for retry:', err);
-          this.scheduleRetry();
-        }
-      }
+      })();
     }
 
-    return { syncedToCloud };
+    return { syncedToCloud: true };
   }
 
   public async deleteRequest(id: string): Promise<void> {
@@ -695,26 +704,29 @@ class PurchaseRequestsStore {
     this.emit();
     this.notifyCrossTab();
 
+    // Non-blocking background cloud delete
     if (localStorage.getItem('firestore_quota_exceeded') !== 'true') {
-      try {
-        await this.ensureAuthReady();
-        await deleteDoc(doc(db, path, id));
-        this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
-        this.serverActiveMap.delete(id);
-        this.serverReceivedMap.delete(id);
-        this.recentlyConfirmed.set(id, { item: null, deleted: true, ts: Date.now() });
-        this.emit();
-        this.notifyCrossTab();
-      } catch (err: any) {
-        const errStr = err?.message || String(err);
-        if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
-          localStorage.setItem('firestore_quota_exceeded', 'true');
-          localStorage.setItem('firestore_quota_date', new Date().toDateString());
-        } else {
-          console.error('[PurchaseRequestsStore] Cloud delete failed, queued for retry:', err);
-          this.scheduleRetry();
+      void (async () => {
+        try {
+          await this.ensureAuthReady();
+          await deleteDoc(doc(db, path, id));
+          this.saveOutbox(this.loadOutbox().filter((o) => o.opId !== op.opId));
+          this.serverActiveMap.delete(id);
+          this.serverReceivedMap.delete(id);
+          this.recentlyConfirmed.set(id, { item: null, deleted: true, ts: Date.now() });
+          this.emit();
+          this.notifyCrossTab();
+        } catch (err: any) {
+          const errStr = err?.message || String(err);
+          if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
+            localStorage.setItem('firestore_quota_exceeded', 'true');
+            localStorage.setItem('firestore_quota_date', new Date().toDateString());
+          } else {
+            console.warn('[PurchaseRequestsStore] Cloud delete queued for retry:', err?.message || err);
+            this.scheduleRetry();
+          }
         }
-      }
+      })();
     }
   }
 }

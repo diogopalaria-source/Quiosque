@@ -29,7 +29,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { collection, addDoc, serverTimestamp, doc, updateDoc, writeBatch, deleteDoc, getDocs } from 'firebase/firestore';
 import { db } from '../lib/firebase';
 import { logAction } from '../lib/logs';
-import { safeAddDoc, safeUpdateDoc } from '../lib/firestoreUtils';
+import { fastAddDoc, fastUpdateDoc, fastDeleteDoc, isQuotaExceeded, isQuotaError, markQuotaExceeded } from '../lib/firestoreUtils';
 import { WasteRecord, StaffConsumption, StaffPayment, Sale, StockItem, Recipe, Purchase, MACRO_INGREDIENTS, StaffDiscountOverride } from '../types';
 import { cn, formatCurrency, getMacroForProduct, getDataPath, getBasePath } from '../lib/utils';
 import { SearchableSelect } from './SearchableSelect';
@@ -355,26 +355,33 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
   const [activeMode, setActiveMode] = React.useState<Mode>(initialMode);
   const [systemStaffList, setSystemStaffList] = React.useState<any[]>([]);
 
-  const [customStaffProducts, setCustomStaffProducts] = React.useState<StaffProduct[]>([]);
+  const [customStaffProducts, setCustomStaffProducts] = React.useState<StaffProduct[]>(() => {
+    try {
+      const cached = localStorage.getItem(`app_cache_staffProducts_${userId}`);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch {}
+    return [];
+  });
   React.useEffect(() => {
+    if (!userId || isQuotaExceeded()) return;
     const fetchCustomProducts = async () => {
       try {
         const colRef = collection(db, `${userId}/staffProducts`);
         const snap = await getDocs(colRef);
-        if (!snap.empty) {
-          const loaded: StaffProduct[] = [];
-          snap.forEach(d => {
-            loaded.push({ id: d.id, ...d.data() } as StaffProduct);
-          });
-          setCustomStaffProducts(loaded);
-        }
+        const loaded: StaffProduct[] = [];
+        snap.forEach(d => {
+          loaded.push({ id: d.id, ...d.data() } as StaffProduct);
+        });
+        setCustomStaffProducts(loaded);
+        try { localStorage.setItem(`app_cache_staffProducts_${userId}`, JSON.stringify(loaded)); } catch {}
       } catch (err) {
-        console.error('Error fetching custom staff products:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
-    if (userId) {
-      fetchCustomProducts();
-    }
+    fetchCustomProducts();
   }, [userId]);
 
   const staffProductsData = React.useMemo(() => {
@@ -454,6 +461,17 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
   }, [initialStaffPayments]);
 
   React.useEffect(() => {
+    const cacheKey = `app_cache_systemStaff_${getDataPath('systemStaff')}`;
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) setSystemStaffList(parsed);
+      }
+    } catch {}
+
+    if (isQuotaExceeded()) return;
+
     const fetchStaff = async () => {
       try {
         const colRef = collection(db, getDataPath('systemStaff'));
@@ -463,8 +481,9 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
           snap.forEach(d => loaded.push({ id: d.id, ...d.data() }));
         }
         setSystemStaffList(loaded);
+        try { localStorage.setItem(cacheKey, JSON.stringify(loaded)); } catch {}
       } catch (err) {
-        console.error('Error fetching systemStaff in WasteRegistration:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
     fetchStaff();
@@ -757,7 +776,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         };
         
         const docRef = doc(db, getDataPath('staffConsumption'), editingTx.id);
-        await safeUpdateDoc(docRef, updatedRecord);
+        fastUpdateDoc(docRef, updatedRecord);
         
         // Atualização reativa imediata na lista abaixo
         setStaffConsumptions(prev => {
@@ -769,7 +788,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         });
         window.dispatchEvent(new CustomEvent('staff-consumption-updated', { detail: { id: editingTx.id, ...updatedRecord } }));
 
-        await logAction(
+        void logAction(
           'Edição',
           'Consumo Equipe',
           `Alterou consumo [ID: ${editingTx.id}] de ${editForm.funcionario}: ${editForm.quantidade}un de ${editForm.produto}`,
@@ -786,7 +805,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         };
         
         const docRef = doc(db, getDataPath('staffPayments'), editingTx.id);
-        await safeUpdateDoc(docRef, updatedRecord);
+        fastUpdateDoc(docRef, updatedRecord);
 
         // Atualização reativa imediata na lista abaixo
         setStaffPayments(prev => {
@@ -798,7 +817,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         });
         window.dispatchEvent(new CustomEvent('staff-payments-updated', { detail: { id: editingTx.id, ...updatedRecord } }));
 
-        await logAction(
+        void logAction(
           'Edição',
           'Pagamento Equipe',
           `Alterou pagamento [ID: ${editingTx.id}] de ${editForm.funcionario} para R$ ${editForm.valorPago}`,
@@ -828,7 +847,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       const collectionPath = isDebit ? 'staffConsumption' : 'staffPayments';
       const docRef = doc(db, getDataPath(collectionPath), deletingTx.id);
       
-      await deleteDoc(docRef);
+      fastDeleteDoc(docRef);
 
       // Remoção reativa imediata na lista abaixo
       if (isDebit) {
@@ -851,7 +870,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         window.dispatchEvent(new CustomEvent('staff-payments-deleted', { detail: deletingTx.id }));
       }
       
-      await logAction(
+      void logAction(
         'Exclusão',
         isDebit ? 'Consumo Equipe' : 'Pagamento Equipe',
         isDebit 
@@ -951,26 +970,9 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         updatedAt: serverTimestamp()
       };
 
-      // Revert old stock deduction if old was Descarte
-      if (originalRecord.acao === 'Descarte') {
-        try {
-          await adjustStockForWasteRecord(originalRecord.produto, originalRecord.quantidade);
-        } catch (stockErr) {
-          console.error('Falha ao reverter estoque antigo:', stockErr);
-        }
-      }
-
-      // Apply new stock deduction if new is Descarte
-      if (updatedRecord.acao === 'Descarte') {
-        try {
-          await adjustStockForWasteRecord(updatedRecord.produto, -updatedRecord.quantidade);
-        } catch (stockErr) {
-          console.error('Falha ao aplicar novo estoque:', stockErr);
-        }
-      }
-
+      // Escrita imediata não-bloqueante
       const docRef = doc(db, getDataPath('wasteRecords'), originalRecord.id);
-      await safeUpdateDoc(docRef, updatedRecord);
+      fastUpdateDoc(docRef, updatedRecord);
 
       // Atualização imediata na lista de descartes abaixo
       setWasteRecords(prev => {
@@ -982,7 +984,19 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       });
       window.dispatchEvent(new CustomEvent('waste-records-updated', { detail: { id: originalRecord.id, ...updatedRecord } }));
 
-      await logAction(
+      // Ajuste de estoque e log em segundo plano (nunca travam o botão)
+      if (!isQuotaExceeded()) {
+        void (async () => {
+          if (originalRecord.acao === 'Descarte') {
+            try { await adjustStockForWasteRecord(originalRecord.produto, originalRecord.quantidade); } catch {}
+          }
+          if (updatedRecord.acao === 'Descarte') {
+            try { await adjustStockForWasteRecord(updatedRecord.produto, -updatedRecord.quantidade); } catch {}
+          }
+        })();
+      }
+
+      void logAction(
         'Edição',
         'Descarte',
         `Alterou descarte [ID: ${originalRecord.id}] de ${updatedRecord.quantidade} un de ${updatedRecord.produto}`,
@@ -1009,16 +1023,8 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
     try {
       const originalRecord = deletingWaste;
 
-      if (originalRecord.acao === 'Descarte') {
-        try {
-          await adjustStockForWasteRecord(originalRecord.produto, originalRecord.quantidade);
-        } catch (stockErr) {
-          console.error('Falha ao reverter estoque do registro excluído:', stockErr);
-        }
-      }
-
       const docRef = doc(db, getDataPath('wasteRecords'), originalRecord.id);
-      await deleteDoc(docRef);
+      fastDeleteDoc(docRef);
 
       // Remoção imediata na lista de descartes abaixo
       setWasteRecords(prev => {
@@ -1030,7 +1036,11 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       });
       window.dispatchEvent(new CustomEvent('waste-records-deleted', { detail: originalRecord.id }));
 
-      await logAction(
+      if (originalRecord.acao === 'Descarte' && !isQuotaExceeded()) {
+        void adjustStockForWasteRecord(originalRecord.produto, originalRecord.quantidade).catch(() => {});
+      }
+
+      void logAction(
         'Exclusão',
         'Descarte',
         `Excluiu descarte de ${originalRecord.quantidade} un de ${originalRecord.produto}`,
@@ -1222,10 +1232,10 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         createdAt: serverTimestamp()
       };
 
-      const docRef = await safeAddDoc(collection(db, getDataPath('wasteRecords')), record);
+      const docRef = fastAddDoc(collection(db, getDataPath('wasteRecords')), record);
       const newWasteRecord = {
         ...record,
-        id: docRef?.id || `waste_${Date.now()}`
+        id: docRef.id
       } as WasteRecord;
 
       // Auto-atualização reativa imediata na tabela de descarte abaixo
@@ -1238,15 +1248,13 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       });
       window.dispatchEvent(new CustomEvent('waste-records-updated', { detail: newWasteRecord }));
 
-      await logAction('Criação', 'Descarte', `Registrou descarte de ${record.quantidade} un de ${record.produto}`, 'wasteRecords', docRef?.id || newWasteRecord.id, record);
+      void logAction('Criação', 'Descarte', `Registrou descarte de ${record.quantidade} un de ${record.produto}`, 'wasteRecords', docRef.id, record);
       
-      // Auto-deduct stock for waste with 'Descarte' action
-      if (record.acao === 'Descarte') {
-        try {
-          await applyDeductionToStock([{ produto: record.produto, quantidade: record.quantidade }]);
-        } catch (stockErr) {
-          console.error('Falha ao auto-deduzir estoque:', stockErr);
-        }
+      // Dedução de estoque em segundo plano para nunca travar a operação do atendente
+      if (record.acao === 'Descarte' && !isQuotaExceeded()) {
+        void applyDeductionToStock([{ produto: record.produto, quantidade: record.quantidade }]).catch(stockErr => {
+          console.warn('Aviso não-bloqueante ao deduzir estoque:', stockErr);
+        });
       }
       
       setSuccess(true);
@@ -1312,7 +1320,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       const participants = [consumptionForm.funcionario, ...consumptionForm.divididoCom];
       const createdItems: StaffConsumption[] = [];
       
-      const promises = participants.map(async (participant, pIdx) => {
+      participants.forEach((participant) => {
         const record = {
           data: consumptionForm.data,
           mes: formatWasteDate(consumptionForm.data, 'MM/yyyy'),
@@ -1326,17 +1334,14 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
           userId: userId || getBasePath(),
           createdAt: serverTimestamp()
         };
-        const docRef = await safeAddDoc(collection(db, getDataPath('staffConsumption')), record);
+        const docRef = fastAddDoc(collection(db, getDataPath('staffConsumption')), record);
         const itemWithId = {
           ...record,
-          id: docRef?.id || `staff_cons_${Date.now()}_${pIdx}`
+          id: docRef.id
         } as StaffConsumption;
         createdItems.push(itemWithId);
-        await logAction('Criação', 'Consumo Equipe', `Registrou consumo para ${record.funcionario}: ${record.quantidade} un de ${record.produto}`, 'staffConsumption', docRef?.id || itemWithId.id, record);
-        return itemWithId;
+        void logAction('Criação', 'Consumo Equipe', `Registrou consumo para ${record.funcionario}: ${record.quantidade} un de ${record.produto}`, 'staffConsumption', docRef.id, record);
       });
-
-      await Promise.all(promises);
 
       // Auto-atualização reativa imediata na lista de consumo abaixo
       setStaffConsumptions(prev => {
@@ -1348,11 +1353,11 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       });
       window.dispatchEvent(new CustomEvent('staff-consumption-updated', { detail: createdItems }));
       
-      // Auto-deduct stock for staff consumption
-      try {
-        await applyDeductionToStock([{ produto: finalProductNameBase, quantidade: quantidade * participants.length }]);
-      } catch (stockErr) {
-        console.error('Falha ao auto-deduzir estoque:', stockErr);
+      // Dedução de estoque em segundo plano (nunca bloqueia o atendente)
+      if (!isQuotaExceeded()) {
+        void applyDeductionToStock([{ produto: finalProductNameBase, quantidade: quantidade * participants.length }]).catch(stockErr => {
+          console.warn('Aviso não-bloqueante ao deduzir estoque:', stockErr);
+        });
       }
       
       setSuccess(true);
@@ -1395,10 +1400,10 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
         createdAt: serverTimestamp()
       };
 
-      const docRef = await safeAddDoc(collection(db, getDataPath('staffPayments')), record);
+      const docRef = fastAddDoc(collection(db, getDataPath('staffPayments')), record);
       const newPayment = {
         ...record,
-        id: docRef?.id || `staff_pay_${Date.now()}`
+        id: docRef.id
       } as StaffPayment;
 
       // Auto-atualização reativa imediata na lista de pagamentos abaixo
@@ -1411,7 +1416,7 @@ export const WasteRegistration: React.FC<WasteRegistrationProps> = ({
       });
       window.dispatchEvent(new CustomEvent('staff-payments-updated', { detail: newPayment }));
 
-      await logAction('Criação', 'Pagamento Equipe', `Registrou pagamento para ${record.funcionario} de R$ ${record.valorPago.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`, 'staffPayments', docRef?.id || newPayment.id, record);
+      void logAction('Criação', 'Pagamento Equipe', `Registrou pagamento para ${record.funcionario} de R$ ${record.valorPago.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}`, 'staffPayments', docRef.id, record);
       
       setSuccess(true);
       setPaymentForm({

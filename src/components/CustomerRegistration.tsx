@@ -24,7 +24,7 @@ import { collection, addDoc, getDocs, query, onSnapshot, serverTimestamp, doc, d
 import { db } from '../lib/firebase';
 import { CustomerRecord } from '../types';
 import { getDataPath, formatCurrency, cn } from '../lib/utils';
-import { safeAddDoc, safeUpdateDoc, handleFirestoreError, OperationType } from '../lib/firestoreUtils';
+import { fastAddDoc, fastUpdateDoc, fastDeleteDoc, isQuotaExceeded, handleFirestoreError, OperationType } from '../lib/firestoreUtils';
 import { format, parseISO, isWithinInterval, startOfMonth, endOfMonth, subDays } from 'date-fns';
 import { logAction } from '../lib/logs';
 
@@ -79,8 +79,9 @@ export const CustomerRegistration: React.FC<CustomerRegistrationProps> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [periodFilter, setPeriodFilter] = useState<'all' | 'this_month' | 'last_7_days'>('all');
 
-  // Real-time synchronization
+  // Real-time synchronization (skipped if quota exhausted)
   useEffect(() => {
+    if (isQuotaExceeded()) return;
     try {
       const colRef = collection(db, getDataPath('customerRegistrations'));
       const unsubscribe = onSnapshot(colRef, (snap) => {
@@ -93,7 +94,7 @@ export const CustomerRegistration: React.FC<CustomerRegistrationProps> = ({
           localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(items));
         } catch {}
       }, (err) => {
-        console.warn('onSnapshot error for customerRegistrations:', err);
+        handleFirestoreError(err, OperationType.LIST, getDataPath('customerRegistrations'));
       });
       return () => unsubscribe();
     } catch (err) {
@@ -153,18 +154,21 @@ export const CustomerRegistration: React.FC<CustomerRegistrationProps> = ({
         createdAt: serverTimestamp()
       };
 
-      const docRef = await safeAddDoc(collection(db, getDataPath('customerRegistrations')), record);
+      const docRef = fastAddDoc(collection(db, getDataPath('customerRegistrations')), record);
       const newCreated: CustomerRecord = {
         ...record,
-        id: docRef?.id || `cust_${Date.now()}`
+        id: docRef.id
       };
 
-      setCustomers(prev => [newCreated, ...prev]);
-      try {
-        localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify([newCreated, ...customers]));
-      } catch {}
+      setCustomers(prev => {
+        const next = [newCreated, ...prev.filter(c => c.id !== newCreated.id)];
+        try {
+          localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
 
-      await logAction('Criação', 'Cadastro Cliente', `Cadastrou cliente "${record.nomeCliente}" da loja "${finalStore}"`, 'customerRegistrations', docRef?.id || '', record);
+      void logAction('Criação', 'Cadastro Cliente', `Cadastrou cliente "${record.nomeCliente}" da loja "${finalStore}"`, 'customerRegistrations', docRef.id, record);
 
       setNomeCliente('');
       setTelefone('');
@@ -209,14 +213,18 @@ export const CustomerRegistration: React.FC<CustomerRegistrationProps> = ({
         valorPedido: !isNaN(valNum) && valNum > 0 ? valNum : 0
       };
 
-      await safeUpdateDoc(doc(db, getDataPath('customerRegistrations'), editingCustomer.id), updates);
+      const targetId = editingCustomer.id;
+      fastUpdateDoc(doc(db, getDataPath('customerRegistrations'), targetId), updates);
       
-      setCustomers(prev => prev.map(c => c.id === editingCustomer.id ? { ...c, ...updates } : c));
-      try {
-        localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(customers.map(c => c.id === editingCustomer.id ? { ...c, ...updates } : c)));
-      } catch {}
+      setCustomers(prev => {
+        const next = prev.map(c => c.id === targetId ? { ...c, ...updates } : c);
+        try {
+          localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
 
-      await logAction('Edição', 'Cadastro Cliente', `Atualizou dados do cliente "${updates.nomeCliente}"`, 'customerRegistrations', editingCustomer.id, updates);
+      void logAction('Edição', 'Cadastro Cliente', `Atualizou dados do cliente "${updates.nomeCliente}"`, 'customerRegistrations', targetId, updates);
 
       setEditingCustomer(null);
       setSuccessMsg('Registro atualizado com sucesso!');
@@ -231,12 +239,15 @@ export const CustomerRegistration: React.FC<CustomerRegistrationProps> = ({
   const handleDeleteCustomer = async (id: string, clienteName: string) => {
     if (!confirm(`Deseja realmente excluir o cadastro do cliente "${clienteName}"?`)) return;
     try {
-      await deleteDoc(doc(db, getDataPath('customerRegistrations'), id));
-      setCustomers(prev => prev.filter(c => c.id !== id));
-      try {
-        localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(customers.filter(c => c.id !== id)));
-      } catch {}
-      await logAction('Exclusão', 'Cadastro Cliente', `Removeu cliente "${clienteName}"`, 'customerRegistrations', id, { nomeCliente: clienteName });
+      fastDeleteDoc(doc(db, getDataPath('customerRegistrations'), id));
+      setCustomers(prev => {
+        const next = prev.filter(c => c.id !== id);
+        try {
+          localStorage.setItem(`app_cache_${getDataPath('customerRegistrations')}`, JSON.stringify(next));
+        } catch {}
+        return next;
+      });
+      void logAction('Exclusão', 'Cadastro Cliente', `Removeu cliente "${clienteName}"`, 'customerRegistrations', id, { nomeCliente: clienteName });
       setSuccessMsg('Cliente excluído com sucesso.');
       setTimeout(() => setSuccessMsg(null), 3000);
     } catch (err) {

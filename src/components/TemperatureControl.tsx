@@ -28,7 +28,7 @@ import {
 import { db, auth } from '../lib/firebase';
 import { collection, addDoc, query, orderBy, onSnapshot, doc, updateDoc, getDocs, limit } from 'firebase/firestore';
 import { TemperatureMeasurement } from '../types';
-import { handleFirestoreError, OperationType, safeAddDoc } from '../lib/firestoreUtils';
+import { handleFirestoreError, OperationType, fastAddDoc, isQuotaExceeded, isQuotaError, markQuotaExceeded } from '../lib/firestoreUtils';
 import { logAction } from '../lib/logs';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -73,8 +73,19 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
 
   const [responsablesList, setResponsablesList] = useState<string[]>(['Ariane', 'Barbara', 'Breno', 'Diogo', 'Free Lancer', 'Nathan', 'Alicia']);
 
-  // Fetch staff from systemStaff and merge with measurements history
+  // Fetch staff once from cache + Firestore (never re-fetch on every measurement change!)
   useEffect(() => {
+    const staffCacheKey = `app_cache_temp_staff_${getDataPath('systemStaff')}`;
+    try {
+      const cached = localStorage.getItem(staffCacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed) && parsed.length > 0) setResponsablesList(parsed);
+      }
+    } catch {}
+
+    if (isQuotaExceeded()) return;
+
     const fetchStaff = async () => {
       try {
         const colRef = collection(db, getDataPath('systemStaff'));
@@ -92,13 +103,15 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
         } else {
           defaultList.forEach(name => names.add(name));
         }
-        setResponsablesList(Array.from(names).sort((a, b) => a.localeCompare(b, 'pt-BR')));
+        const sorted = Array.from(names).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+        setResponsablesList(sorted);
+        try { localStorage.setItem(staffCacheKey, JSON.stringify(sorted)); } catch {}
       } catch (err) {
-        console.error('Error fetching staff for temperature:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
     fetchStaff();
-  }, [measurements]);
+  }, []);
 
   // Auto-detect and prefill staff member
   useEffect(() => {
@@ -119,10 +132,27 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
     }
   }, [responsablesList]);
 
-  // Fetch all measurements
+  // Fetch all measurements: hydrate cache instantaneously, then sync via onSnapshot
   useEffect(() => {
-    setLoading(true);
     const path = getDataPath('temperatureMeasurements');
+    const cacheKey = `app_cache_${path}`;
+
+    try {
+      const cached = localStorage.getItem(cacheKey);
+      if (cached) {
+        const parsed = JSON.parse(cached);
+        if (Array.isArray(parsed)) {
+          setMeasurements(parsed);
+          setLoading(false);
+        }
+      }
+    } catch {}
+
+    if (isQuotaExceeded()) {
+      setLoading(false);
+      return;
+    }
+
     const q = query(
       collection(db, path),
       orderBy('data_registro', 'desc'),
@@ -133,19 +163,18 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
       const data: TemperatureMeasurement[] = [];
       snapshot.forEach((doc) => {
         const item = { id: doc.id, ...doc.data() } as TemperatureMeasurement;
-        // Dynamically recalculate/override compliance to reflect correct range in the UI tables/PDF/charts
         if (item.id_equipamento) {
           item.status_conformidade = checkCompliance(item.id_equipamento, item.temperatura);
         }
         data.push(item);
       });
-      // Sort precisely in memory by data_registro desc, then hora_registro desc
       data.sort((a, b) => {
         const dateCompare = b.data_registro.localeCompare(a.data_registro);
         if (dateCompare !== 0) return dateCompare;
         return b.hora_registro.localeCompare(a.hora_registro);
       });
       setMeasurements(data);
+      try { localStorage.setItem(cacheKey, JSON.stringify(data)); } catch {}
       setLoading(false);
     }, (error) => {
       handleFirestoreError(error, OperationType.GET, path);
@@ -356,11 +385,12 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
       };
 
       const path = getDataPath('temperatureMeasurements');
-      const docRef = await safeAddDoc(collection(db, path), record);
+      // Escrita imediata com ID real e sincronização em segundo plano (nunca trava o botão)
+      const docRef = fastAddDoc(collection(db, path), record);
 
       const newMeasurement: TemperatureMeasurement = {
         ...record,
-        id: docRef?.id || `temp_${Date.now()}`
+        id: docRef.id
       };
 
       // Atualização otimista imediata na tabela e gráficos abaixo
@@ -374,8 +404,8 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
 
       window.dispatchEvent(new CustomEvent('temperature-updated', { detail: newMeasurement }));
 
-      // Log the creation in system logs
-      await logAction(
+      // Log não-bloqueante em segundo plano
+      void logAction(
         'Criação',
         'Controle Temperatura',
         `Registrou temperatura de ${tempNum}°C (${finalCompliance}) para o(a) ${selectedEquipment}`,
@@ -388,7 +418,6 @@ export const TemperatureControl: React.FC<TemperatureControlProps> = ({
       setTempValue('');
       setJustificativa('');
       
-      // Clear success alert after 4 seconds
       setTimeout(() => {
         setSuccessMessage(null);
       }, 4000);

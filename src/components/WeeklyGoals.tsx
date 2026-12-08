@@ -24,7 +24,7 @@ import { collection, doc, setDoc, addDoc, updateDoc, getDocs, query, onSnapshot,
 import { db } from '../lib/firebase';
 import { WeeklyGoalRecord, Sale } from '../types';
 import { getDataPath, formatCurrency, cn } from '../lib/utils';
-import { safeSetDoc, safeAddDoc, safeUpdateDoc, handleFirestoreError, OperationType } from '../lib/firestoreUtils';
+import { safeSetDoc, safeAddDoc, safeUpdateDoc, handleFirestoreError, OperationType, isQuotaExceeded, isQuotaError, markQuotaExceeded } from '../lib/firestoreUtils';
 import { format, parseISO, addDays, subDays } from 'date-fns';
 import { logAction } from '../lib/logs';
 
@@ -153,8 +153,9 @@ export const WeeklyGoals: React.FC<WeeklyGoalsProps> = ({
   const [prevYearInput, setPrevYearInput] = useState('');
   const [selectedWeekKey, setSelectedWeekKey] = useState(currentCycle.weekKey);
 
-  // Sync weekly goals from Firestore
+  // Sync weekly goals from Firestore (com proteção de cota)
   useEffect(() => {
+    if (isQuotaExceeded()) return;
     try {
       const colRef = collection(db, getDataPath('weeklyGoals'));
       const unsubscribe = onSnapshot(colRef, (snap) => {
@@ -167,7 +168,11 @@ export const WeeklyGoals: React.FC<WeeklyGoalsProps> = ({
           localStorage.setItem(`app_cache_${getDataPath('weeklyGoals')}`, JSON.stringify(records));
         } catch {}
       }, (err) => {
-        console.warn('onSnapshot weeklyGoals error:', err);
+        if (isQuotaError(err)) {
+          markQuotaExceeded();
+        } else {
+          console.warn('onSnapshot weeklyGoals error:', err);
+        }
       });
       return () => unsubscribe();
     } catch (err) {

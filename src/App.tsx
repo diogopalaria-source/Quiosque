@@ -8,7 +8,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, Suspense } from 'react';
 import { 
   LayoutDashboard, 
   Upload as UploadIcon, 
@@ -37,20 +37,21 @@ import {
 import { cn, getMacroForProduct, formatCurrency, getDataPath, getBasePath } from './lib/utils';
 import { Sale, Purchase, BankTransaction, StockItem, MonthlyClosing, FinancialRecord, StaffConsumption, StaffPayment, PurchaseRequest, Recipe, StaffDiscountOverride } from './types';
 import { PurchaseReviewModal } from './components/PurchaseReviewModal';
-import { Dashboard } from './components/Dashboard';
-import { Indicators } from './components/Indicators';
 import { CSVUpload } from './components/CSVUpload';
-import { PosApiSyncCard } from './components/PosApiSyncCard';
-import { CashFlow } from './components/CashFlow';
 import { OperationHub } from './components/OperationHub';
-import { InventoryDashboard } from './components/InventoryDashboard';
-import { LogCenter } from './components/LogCenter';
 import { StockCountQrModal } from './components/StockCountQrModal';
 import { StockCounting } from './components/StockCounting';
 import { motion, AnimatePresence } from 'motion/react';
 import { MultiSelect } from './components/MultiSelect';
 import JSZip from 'jszip';
 import Papa from 'papaparse';
+
+// Lazy-load dos módulos pesados exclusivos do administrador (carregamento ultrarrápido para atendentes no quiosque)
+const Dashboard = React.lazy(() => import('./components/Dashboard').then(m => ({ default: m.Dashboard })));
+const Indicators = React.lazy(() => import('./components/Indicators').then(m => ({ default: m.Indicators })));
+const CashFlow = React.lazy(() => import('./components/CashFlow').then(m => ({ default: m.CashFlow })));
+const InventoryDashboard = React.lazy(() => import('./components/InventoryDashboard').then(m => ({ default: m.InventoryDashboard })));
+const LogCenter = React.lazy(() => import('./components/LogCenter').then(m => ({ default: m.LogCenter })));
 
 // Firebase imports
 import { auth, db, signInWithGoogle, logout, googleProvider } from './lib/firebase';
@@ -70,7 +71,7 @@ import {
   updateDoc
 } from 'firebase/firestore';
 import { signInAnonymously } from 'firebase/auth';
-import { OperationType, handleFirestoreError } from './lib/firestoreUtils';
+import { OperationType, handleFirestoreError, isQuotaExceeded, isQuotaError, markQuotaExceeded, flushOfflineWritesQueue } from './lib/firestoreUtils';
 import { purchaseRequestsStore } from './lib/purchaseRequestsStore';
 
 type Tab = 'dashboard' | 'upload' | 'cashflow' | 'indicators' | 'waste' | 'inventory' | 'logs' | 'stock_count';
@@ -248,24 +249,6 @@ export default function App() {
   const [backupError, setBackupError] = useState<string | null>(null);
   const [isAuthorizingDrive, setIsAuthorizingDrive] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
-
-  // Alfa Labs API Integrations States
-  const [alfaToken, setAlfaToken] = useState<string>(() => localStorage.getItem('alfa_token') || '');
-  const [alfaFilialId, setAlfaFilialId] = useState<string>(() => localStorage.getItem('alfa_filial_id') || '1');
-  const [alfaDate, setAlfaDate] = useState<string>(() => {
-    const d = new Date();
-    d.setDate(d.getDate() - 1);
-    return d.toISOString().split('T')[0];
-  });
-  const [alfaSyncing, setAlfaSyncing] = useState<boolean>(false);
-  const [alfaResult, setAlfaResult] = useState<any | null>(null);
-  const [alfaError, setAlfaError] = useState<string | null>(null);
-  const [alfaSaving, setAlfaSaving] = useState<boolean>(false);
-  
-  // Validation States for connection testing
-  const [alfaValidating, setAlfaValidating] = useState<boolean>(false);
-  const [alfaValidationResult, setAlfaValidationResult] = useState<any | null>(null);
-  const [alfaValidationError, setAlfaValidationError] = useState<string | null>(null);
 
   // Auth Listener
   useEffect(() => {
@@ -614,83 +597,30 @@ export default function App() {
     void purchaseRequestsStore.forceRefresh();
   }, [dataPath, isGiseleMode, user?.uid]);
 
-  // Catch-up automático do robô das 06:00 BRT: garante que o faturamento de ontem nas Metas seja preenchido caso o servidor tenha hibernado de madrugada
+  // Sincronização em segundo plano da fila local de gravações otimistas dos atendentes
   useEffect(() => {
     if (!dataPath) return;
-
-    const ensureYesterdayDailyGoal = async () => {
-      try {
-        const now = new Date();
-        const fmt = new Intl.DateTimeFormat('en-CA', {
-          timeZone: 'America/Sao_Paulo',
-          year: 'numeric',
-          month: '2-digit',
-          day: '2-digit',
-          hour: '2-digit',
-          hour12: false
-        });
-        const parts: Record<string, string> = {};
-        for (const p of fmt.formatToParts(now)) {
-          parts[p.type] = p.value;
-        }
-        const brHour = Number(parts.hour) % 24;
-        if (brHour < 6) return;
-
-        const todayBr = `${parts.year}-${parts.month}-${parts.day}`;
-        const [y, m, d] = todayBr.split('-').map(Number);
-        const utcYest = new Date(Date.UTC(y, m - 1, d));
-        utcYest.setUTCDate(utcYest.getUTCDate() - 1);
-        const yesterdayStr = utcYest.toISOString().split('T')[0];
-
-        const cacheFlagKey = `alfa_goal_autosync_${dataPath}_${yesterdayStr}`;
-        if (localStorage.getItem(cacheFlagKey) === 'true') return;
-
-        // Calcula weekKey (ciclo Quinta -> Quarta) da data de ontem
-        const dt = new Date(Date.UTC(utcYest.getUTCFullYear(), utcYest.getUTCMonth(), utcYest.getUTCDate(), 12, 0, 0));
-        const dayOfWeek = dt.getUTCDay();
-        const diffToThu = dayOfWeek >= 4 ? dayOfWeek - 4 : dayOfWeek + 3;
-        const startThu = new Date(dt);
-        startThu.setUTCDate(dt.getUTCDate() - diffToThu);
-        const weekKey = startThu.toISOString().split('T')[0];
-
-        // Se já houver valor preenchido (manual ou pelo cron), não sobrescrever nem chamar API
-        const goalSnap = await getDoc(doc(db, `${dataPath}/weeklyGoals`, weekKey));
-        if (goalSnap.exists()) {
-          const existingDaily = goalSnap.data()?.dailySales;
-          if (existingDaily && existingDaily[yesterdayStr] !== undefined) {
-            localStorage.setItem(cacheFlagKey, 'true');
-            return;
-          }
-        }
-
-        const savedToken = localStorage.getItem('pos_api_token') || undefined;
-        const res = await fetch('/api/alfalabs/sync-daily-goal', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            date: yesterdayStr,
-            dataPath,
-            token: savedToken,
-            forceOverwrite: false,
-            triggerSource: 'Robô 06:00 AM (Catch-up Acesso)'
-          })
-        });
-
-        if (res.ok) {
-          const result = await res.json();
-          if (result?.success) {
-            localStorage.setItem(cacheFlagKey, 'true');
-          }
-        }
-      } catch {
-        // Silencioso para nunca interromper a navegação do operador
+    const triggerFlush = () => {
+      if (navigator.onLine && !isQuotaExceeded()) {
+        void flushOfflineWritesQueue(db);
       }
     };
-
-    void ensureYesterdayDailyGoal();
+    const initialTimer = setTimeout(triggerFlush, 1500);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') triggerFlush();
+    };
+    window.addEventListener('online', triggerFlush);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      clearTimeout(initialTimer);
+      window.removeEventListener('online', triggerFlush);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [dataPath]);
 
-  // Firestore Sync
+  // Firestore Sync otimizado:
+  // - Atendentes carregam APENAS coleções leves operacionais (sem baixar milhares de registros de vendas/compras/extratos)
+  // - Renderização instantânea do cache local + atualização silenciosa em segundo plano
   useEffect(() => {
     if (!dataPath) {
       setSalesData([]);
@@ -705,8 +635,8 @@ export default function App() {
     setSyncError(null);
 
     const collections = [
-      { name: 'sales', setter: setSalesData },
-      { name: 'purchases', setter: setPurchasesData },
+      { name: 'sales', setter: setSalesData, adminOnly: true },
+      { name: 'purchases', setter: setPurchasesData, adminOnly: true },
       { name: 'bankTransactions', setter: setBankData, adminOnly: true },
       { name: 'stock', setter: setStockData },
       { name: 'financialRecords', setter: setFinancialData, adminOnly: true },
@@ -717,14 +647,135 @@ export default function App() {
       { name: 'staffDiscountOverrides', setter: setStaffDiscountOverrides },
     ].filter(col => !(isAttendant && col.adminOnly));
 
-    const loadAllCollections = async () => {
-      const todayStr = new Date().toDateString();
-      const quotaDate = localStorage.getItem('firestore_quota_date');
-      if (quotaDate !== todayStr) {
-        localStorage.removeItem('firestore_quota_exceeded');
-        localStorage.removeItem('firestore_quota_date');
+    const hydrateLocalFinancialFallbackIfEmpty = async (
+      currentFinCount: number,
+      currentBankCount: number
+    ) => {
+      if (isAttendant) return;
+
+      // Hidratação somente-leitura local dos arquivos oficiais caso o banco esteja vazio (sem apagar nem reescrever no Firestore)
+      if (currentFinCount === 0) {
+        try {
+          const resFin = await fetch('/assets/aistudio/Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv');
+          if (resFin.ok) {
+            const textFin = await resFin.text();
+            Papa.parse(textFin, {
+              header: true,
+              skipEmptyLines: true,
+              complete: (results) => {
+                if (results.data && results.data.length > 0) {
+                  const occurrences: Record<string, number> = {};
+                  const parsedItems = (results.data as any[]).map(row => {
+                    const rawMes = row['Mês'] || row['Mes'] || '';
+                    const rawValor = row['Valor'] || '';
+                    const tipo = row['Tipo'] || 'Custo';
+                    const classificacao = row['Classificação'] || row['Classificacao'] || 'Geral';
+                    const detalhes = row['Detalhes'] || '';
+                    const observacoes = row['Observações'] || row['Observacoes'] || '';
+                    const valorNum = parseCSVAmount(rawValor);
+                    const normalizedMes = normalizeMonth(rawMes);
+                    if (!normalizedMes || valorNum === 0) return null;
+                    return {
+                      id: 'fin_' + Math.random().toString(36).substring(2, 9),
+                      mes: normalizedMes,
+                      valor: valorNum,
+                      tipo: tipo.toLowerCase().includes('rec') ? 'Receita' : 'Despesa',
+                      classificacao,
+                      detalhes,
+                      observacoes
+                    };
+                  }).filter(Boolean).map((item: any) => {
+                    const key = `${item.mes}_${item.tipo}_${item.classificacao}_${item.detalhes}_${item.valor}`.toLowerCase().trim();
+                    occurrences[key] = (occurrences[key] || 0) + 1;
+                    return { ...item, seq: occurrences[key] };
+                  });
+                  if (parsedItems.length > 0) {
+                    setFinancialData(parsedItems);
+                    try { localStorage.setItem(`app_cache_${dataPath}/financialRecords`, JSON.stringify(parsedItems)); } catch {}
+                  }
+                }
+              }
+            });
+          }
+        } catch {}
       }
-      const quotaExhausted = localStorage.getItem('firestore_quota_exceeded') === 'true';
+
+      if (currentBankCount === 0) {
+        try {
+          const allParsedBankItems: any[] = [];
+          const occurrences: Record<string, number> = {};
+          const addBankItem = (rawData: string, descricao: string, rawValor: any) => {
+            const data = normalizeDayDate(rawData);
+            const valorNum = parseCSVAmount(String(rawValor));
+            if (!data || valorNum === 0) return;
+            const lower = descricao.toLowerCase();
+            if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return;
+            const item = {
+              id: 'bank_' + Math.random().toString(36).substring(2, 9),
+              data,
+              descricao: descricao.trim(),
+              categoria: 'Outros',
+              valor: Math.abs(valorNum),
+              tipo: valorNum >= 0 ? 'Entrada' : 'Saída'
+            };
+            const key = `${item.data}_${item.descricao}_${item.valor}_${item.tipo}`.toLowerCase().trim();
+            occurrences[key] = (occurrences[key] || 0) + 1;
+            allParsedBankItems.push({ ...item, seq: occurrences[key] });
+          };
+
+          const [resMay, resJuly, resAug, resNov] = await Promise.allSettled([
+            fetch('/assets/aistudio/extrato_may_2026.csv'),
+            fetch('/assets/aistudio/extrato_july_2026.txt'),
+            fetch('/assets/aistudio/extrato_august_2026.txt'),
+            fetch('/assets/aistudio/extrato_bancario_18406d12.csv'),
+          ]);
+
+          if (resMay.status === 'fulfilled' && resMay.value.ok) {
+            const textMay = await resMay.value.text();
+            Papa.parse(textMay, {
+              header: true,
+              skipEmptyLines: true,
+              complete: (results) => {
+                (results.data as any[]).forEach(row => {
+                  addBankItem(row.Data || row.data || '', row['Razão social'] || row.descricao || row.Descricao || '', row.Valor || row.valor || '0');
+                });
+              }
+            });
+          }
+          for (const resTxt of [resJuly, resAug]) {
+            if (resTxt.status === 'fulfilled' && resTxt.value.ok) {
+              const txt = await resTxt.value.text();
+              const parts = txt.split(';').map(p => p.trim());
+              for (let i = 0; i < parts.length - 2; i += 3) {
+                if (/^\d{2}\/\d{2}\/\d{4}$/.test(parts[i])) {
+                  addBankItem(parts[i], parts[i + 1], parts[i + 2]);
+                }
+              }
+            }
+          }
+          if (resNov.status === 'fulfilled' && resNov.value.ok) {
+            const textNov = await resNov.value.text();
+            Papa.parse(textNov, {
+              header: true,
+              skipEmptyLines: true,
+              complete: (results) => {
+                (results.data as any[]).forEach(row => {
+                  addBankItem(row.data || row.Data || '', row.descricao || row.Descricao || '', row.valor || row.Valor || '0');
+                });
+              }
+            });
+          }
+
+          if (allParsedBankItems.length > 0) {
+            setBankData(allParsedBankItems);
+            try { localStorage.setItem(`app_cache_${dataPath}/bankTransactions`, JSON.stringify(allParsedBankItems)); } catch {}
+          }
+        } catch {}
+      }
+    };
+
+    const loadAllCollections = async () => {
+      const loadedCounts: Record<string, number> = {};
 
       // 1. Carregar do cache local para renderização instantânea para todas as coleções
       collections.forEach(({ name, setter }) => {
@@ -735,13 +786,20 @@ export default function App() {
           if (cached) {
             const parsed = JSON.parse(cached);
             if (Array.isArray(parsed)) {
+              loadedCounts[name] = parsed.length;
               setter(parsed);
             }
           }
         } catch {}
       });
 
-      if (quotaExhausted) return;
+      if (isQuotaExceeded()) {
+        await hydrateLocalFinancialFallbackIfEmpty(
+          loadedCounts['financialRecords'] || 0,
+          loadedCounts['bankTransactions'] || 0
+        );
+        return;
+      }
 
       // 2. Buscar dados atualizados em paralelo via getDocs para todas as coleções simultaneamente
       await Promise.allSettled(
@@ -765,42 +823,59 @@ export default function App() {
               }
               return item;
             });
+            loadedCounts[name] = data.length;
             setter(data);
             try {
               localStorage.setItem(cacheKey, JSON.stringify(data));
             } catch {}
           } catch (error: any) {
-            const errStr = error?.message || String(error);
-            if (errStr.includes('Quota limit exceeded') || errStr.includes('resource-exhausted')) {
-              localStorage.setItem('firestore_quota_exceeded', 'true');
-              localStorage.setItem('firestore_quota_date', new Date().toDateString());
+            if (isQuotaError(error)) {
+              markQuotaExceeded();
             } else {
               console.warn(`Error fetching ${name}:`, error);
             }
           }
         })
       );
+
+      await hydrateLocalFinancialFallbackIfEmpty(
+        loadedCounts['financialRecords'] || 0,
+        loadedCounts['bankTransactions'] || 0
+      );
     };
 
     loadAllCollections();
   }, [dataPath, isAttendant]);
 
-  // Listener para atualizações reativas automáticas em tela (Consumo, Pagamentos, Descartes, Compras, etc.)
-  // Mantém os dados da tela 100% atualizados sem disparar novas leituras no Firestore (preserva a cota diária gratuita)
+  // Listener para atualizações reativas automáticas em tela (Consumo, Pagamentos, Descartes, Estoque, etc.)
+  // Atualiza estado e cache local imediatamente sem disparar novas leituras no Firestore
   useEffect(() => {
+    const activePath = dataPath || getBasePath();
+    const saveCache = (colName: string, items: any[]) => {
+      try {
+        localStorage.setItem(`app_cache_${activePath}/${colName}`, JSON.stringify(items));
+      } catch {}
+    };
+
     const handleStaffConsUpdated = (e: any) => {
       const detail = e.detail;
       const items = Array.isArray(detail) ? detail : [detail];
       setStaffConsumptionData(prev => {
         const map = new Map(prev.map(i => [i.id, i]));
         items.forEach(it => { if (it && it.id) map.set(it.id, { ...map.get(it.id), ...it }); });
-        return Array.from(map.values());
+        const next = Array.from(map.values());
+        saveCache('staffConsumption', next);
+        return next;
       });
     };
 
     const handleStaffConsDeleted = (e: any) => {
       const id = e.detail;
-      setStaffConsumptionData(prev => prev.filter(i => i.id !== id));
+      setStaffConsumptionData(prev => {
+        const next = prev.filter(i => i.id !== id);
+        saveCache('staffConsumption', next);
+        return next;
+      });
     };
 
     const handleStaffPayUpdated = (e: any) => {
@@ -808,13 +883,19 @@ export default function App() {
       setStaffPaymentsData(prev => {
         const map = new Map(prev.map(i => [i.id, i]));
         if (item && item.id) map.set(item.id, { ...map.get(item.id), ...item });
-        return Array.from(map.values());
+        const next = Array.from(map.values());
+        saveCache('staffPayments', next);
+        return next;
       });
     };
 
     const handleStaffPayDeleted = (e: any) => {
       const id = e.detail;
-      setStaffPaymentsData(prev => prev.filter(i => i.id !== id));
+      setStaffPaymentsData(prev => {
+        const next = prev.filter(i => i.id !== id);
+        saveCache('staffPayments', next);
+        return next;
+      });
     };
 
     const handleWasteUpdated = (e: any) => {
@@ -822,26 +903,55 @@ export default function App() {
       setWasteData(prev => {
         const map = new Map(prev.map(i => [i.id, i]));
         if (item && item.id) map.set(item.id, { ...map.get(item.id), ...item });
-        return Array.from(map.values());
+        const next = Array.from(map.values());
+        saveCache('wasteRecords', next);
+        return next;
       });
     };
 
     const handleWasteDeleted = (e: any) => {
       const id = e.detail;
-      setWasteData(prev => prev.filter(i => i.id !== id));
+      setWasteData(prev => {
+        const next = prev.filter(i => i.id !== id);
+        saveCache('wasteRecords', next);
+        return next;
+      });
+    };
+
+    const handleStockUpdated = (e: any) => {
+      const detail = e.detail;
+      const items = Array.isArray(detail) ? detail : [detail];
+      setStockData(prev => {
+        const map = new Map<string, StockItem>(prev.map(i => [i.id || i.produto.toLowerCase().trim(), i]));
+        items.forEach((it: StockItem) => {
+          if (!it) return;
+          const key = it.id || (it.produto || '').toLowerCase().trim();
+          if (!key) return;
+          const existing = map.get(key);
+          map.set(key, existing ? { ...existing, ...it } : it);
+        });
+        const next = Array.from(map.values());
+        saveCache('stock', next);
+        return next;
+      });
     };
 
     const handleStaffOverridesUpdated = (e: any) => {
       const item = e.detail;
       setStaffDiscountOverrides(prev => {
         const next = [...prev.filter(o => o.productId !== item.productId), item];
+        saveCache('staffDiscountOverrides', next);
         return next;
       });
     };
 
     const handleStaffOverridesDeleted = (e: any) => {
       const prodId = e.detail;
-      setStaffDiscountOverrides(prev => prev.filter(o => o.productId !== prodId));
+      setStaffDiscountOverrides(prev => {
+        const next = prev.filter(o => o.productId !== prodId);
+        saveCache('staffDiscountOverrides', next);
+        return next;
+      });
     };
 
     window.addEventListener('staff-consumption-updated', handleStaffConsUpdated);
@@ -850,6 +960,7 @@ export default function App() {
     window.addEventListener('staff-payments-deleted', handleStaffPayDeleted);
     window.addEventListener('waste-records-updated', handleWasteUpdated);
     window.addEventListener('waste-records-deleted', handleWasteDeleted);
+    window.addEventListener('stock-updated', handleStockUpdated);
     window.addEventListener('staff-overrides-updated', handleStaffOverridesUpdated);
     window.addEventListener('staff-overrides-deleted', handleStaffOverridesDeleted);
 
@@ -860,568 +971,60 @@ export default function App() {
       window.removeEventListener('staff-payments-deleted', handleStaffPayDeleted);
       window.removeEventListener('waste-records-updated', handleWasteUpdated);
       window.removeEventListener('waste-records-deleted', handleWasteDeleted);
+      window.removeEventListener('stock-updated', handleStockUpdated);
       window.removeEventListener('staff-overrides-updated', handleStaffOverridesUpdated);
       window.removeEventListener('staff-overrides-deleted', handleStaffOverridesDeleted);
     };
-  }, []);
+  }, [dataPath]);
 
-  // Data patching for specific known errors (Alexandre 2029) and Natan -> Nathan migration
+  // Manutenção pontual exclusiva do administrador (roda apenas 1 vez por navegador via localStorage, jamais para atendentes)
   useEffect(() => {
-    if (!dataPath || !isAuthorized || !user) return;
-    
-    // Procura por registro com erro conhecido de data (informado pelo usuário)
+    if (!dataPath || !isAuthorized || !user || isQuotaExceeded()) return;
+
     const alexandreErrado = staffConsumptionData.find(c => 
       c.funcionario === 'Alexandre' && (c.data === '08/02/2029' || c.data === '2029-02-08')
     );
-    
-    if (alexandreErrado && alexandreErrado.id && dataPath) {
-      console.log('Aplicando correção automática de data para Alexandre...');
+    if (alexandreErrado && alexandreErrado.id) {
       updateDoc(doc(db, `${dataPath}/staffConsumption`, alexandreErrado.id), {
         data: '08/02/2026'
-      }).catch(err => console.error('Falha ao corrigir data:', err));
+      }).catch(() => {});
     }
 
-    // Auto-migrate any Firestore documents with 'Natan' to 'Nathan'
-    const migrateNatanInFirestore = async () => {
-      const migratedFlag = sessionStorage.getItem('natan_to_nathan_migrated_v1');
-      if (migratedFlag === 'true') return;
+    const runAdminMaintenance = async () => {
+      // 1. Expurgo automático de logs antigos (1x por dia apenas quando Admin acessa)
+      const todayStr = new Date().toISOString().split('T')[0];
+      const lastPurgeKey = `last_log_autopurge_v2_${todayStr}`;
+      if (localStorage.getItem(lastPurgeKey) !== 'true') {
+        try {
+          const { autoPurgeOldLogs } = await import('./lib/logs');
+          await autoPurgeOldLogs(10);
+          localStorage.setItem(lastPurgeKey, 'true');
+        } catch {}
+      }
 
+      // 2. Migração única Natan -> Nathan (1x permanente via localStorage)
+      const migratedFlag = localStorage.getItem('natan_to_nathan_migrated_perm_v1');
+      if (migratedFlag === 'true' || isQuotaExceeded()) return;
       try {
-        const { getDocs, collection, updateDoc: updateFireDoc, doc: fireDoc } = await import('firebase/firestore');
-        
-        // 1. staffConsumption
-        try {
-          const snap = await getDocs(collection(db, `${dataPath}/staffConsumption`));
+        const targets = [
+          { path: `${dataPath}/staffConsumption`, field: 'funcionario' },
+          { path: `${dataPath}/staffPayments`, field: 'funcionario' },
+          { path: `${dataPath}/wasteRecords`, field: 'responsavel' },
+        ];
+        for (const t of targets) {
+          const snap = await getDocs(query(collection(db, t.path), where(t.field, '==', 'Natan')));
           for (const d of snap.docs) {
-            const data = d.data();
-            if (data.funcionario === 'Natan') {
-              await updateFireDoc(fireDoc(db, `${dataPath}/staffConsumption`, d.id), { funcionario: 'Nathan' });
-            }
+            await updateDoc(doc(db, t.path, d.id), { [t.field]: 'Nathan' });
           }
-        } catch (e) {
-          console.warn('Migração staffConsumption Natan->Nathan:', e);
         }
-
-        // 2. staffPayments
-        try {
-          const snap = await getDocs(collection(db, `${dataPath}/staffPayments`));
-          for (const d of snap.docs) {
-            const data = d.data();
-            if (data.funcionario === 'Natan') {
-              await updateFireDoc(fireDoc(db, `${dataPath}/staffPayments`, d.id), { funcionario: 'Nathan' });
-            }
-          }
-        } catch (e) {
-          console.warn('Migração staffPayments Natan->Nathan:', e);
-        }
-
-        // 3. wasteRecords
-        try {
-          const snap = await getDocs(collection(db, `${dataPath}/wasteRecords`));
-          for (const d of snap.docs) {
-            const data = d.data();
-            if (data.responsavel === 'Natan') {
-              await updateFireDoc(fireDoc(db, `${dataPath}/wasteRecords`, d.id), { responsavel: 'Nathan' });
-            }
-          }
-        } catch (e) {
-          console.warn('Migração wasteRecords Natan->Nathan:', e);
-        }
-
-        // 4. temperatureMeasurements
-        try {
-          const snap = await getDocs(collection(db, getDataPath('temperatureMeasurements')));
-          for (const d of snap.docs) {
-            const data = d.data();
-            if (data.funcionario === 'Natan') {
-              await updateFireDoc(fireDoc(db, getDataPath('temperatureMeasurements'), d.id), { funcionario: 'Nathan' });
-            }
-          }
-        } catch (e) {
-          console.warn('Migração temperatureMeasurements Natan->Nathan:', e);
-        }
-
-        sessionStorage.setItem('natan_to_nathan_migrated_v1', 'true');
+        localStorage.setItem('natan_to_nathan_migrated_perm_v1', 'true');
       } catch (err) {
-        console.error('Erro na migração de Natan para Nathan:', err);
+        if (isQuotaError(err)) markQuotaExceeded();
       }
     };
 
-    migrateNatanInFirestore();
-  }, [staffConsumptionData, isAuthorized, user, dataPath]);
-
-  // Patch database with user's corrected values and remove macadamia test item
-  useEffect(() => {
-    if (!dataPath || !user) return;
-
-    const applyStockCorrections = async () => {
-      // Use flag to run only once per page session
-      const correctedFlag = sessionStorage.getItem('stock_corrections_version_7');
-      if (correctedFlag === 'true') return;
-
-      console.log('--- STARTING RESILIENT STOCK AND PURCHASES DATA PATCHING ---');
-      try {
-        const { getDocs, deleteDoc, updateDoc, doc, collection } = await import('firebase/firestore');
-
-        // 2. Correct purchases
-        try {
-          const purSnap = await getDocs(collection(db, `${dataPath}/purchases`));
-          for (const d of purSnap.docs) {
-            try {
-              const pur = d.data();
-              const name = String(pur.produto || '').toLowerCase().trim();
-
-              if (name.includes('macadamia') || name.includes('macadâmia')) {
-                console.log(`Deletando compra de macadamia: ${d.id}`);
-                await deleteDoc(doc(db, `${dataPath}/purchases`, d.id));
-              } else if (name.includes('batata doce') || (name.includes('pão de queijo') && name.includes('batata') && !name.includes('bacon'))) {
-                const qty = Number(pur.quantidade) || 1;
-                const newUnit = 1.54;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/purchases`, d.id), {
-                  custoUnitario: newUnit,
-                  total: newTotal
-                });
-              } else if (name.includes('sopa de bacon') || name.includes('sopa bacon') || name.includes('batata com bacon') || name.includes('batata e bacon')) {
-                const qty = Number(pur.quantidade) || 1;
-                const newUnit = 17.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/purchases`, d.id), {
-                  custoUnitario: newUnit,
-                  total: newTotal
-                });
-              } else if (name.includes('caldo verde')) {
-                const qty = Number(pur.quantidade) || 1;
-                const newUnit = 17.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/purchases`, d.id), {
-                  custoUnitario: newUnit,
-                  total: newTotal
-                });
-              } else if (name.includes('mandioquinha')) {
-                const qty = Number(pur.quantidade) || 1;
-                const newUnit = 15.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/purchases`, d.id), {
-                  custoUnitario: newUnit,
-                  total: newTotal
-                });
-              }
-            } catch (singleItemErr) {
-              console.warn(`Alerta ao corrigir purchase individual ${d.id}:`, singleItemErr);
-            }
-          }
-        } catch (catErr) {
-          console.warn('Coleção branch de purchases pulada devido a restrições de leitura:', catErr);
-        }
-
-        // 3. Correct stock
-        try {
-          const stockSnap = await getDocs(collection(db, `${dataPath}/stock`));
-          for (const d of stockSnap.docs) {
-            try {
-              const item = d.data();
-              const name = String(item.produto || '').toLowerCase().trim();
-
-              if (name.includes('macadamia') || name.includes('macadâmia')) {
-                console.log(`Deletando estoque de macadamia: ${d.id}`);
-                await deleteDoc(doc(db, `${dataPath}/stock`, d.id));
-              } else if (name.includes('batata doce') || (name.includes('pão de queijo') && name.includes('batata') && !name.includes('bacon'))) {
-                const qty = Number(item.estoqueAtual) || 0;
-                const newUnit = 1.54;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/stock`, d.id), {
-                  produto: item.produto || 'Pão de queijo Batata Doce',
-                  estoqueAtual: qty,
-                  custoUnitario: newUnit,
-                  valorTotal: newTotal
-                });
-              } else if (name.includes('sopa de bacon') || name.includes('sopa bacon') || name.includes('batata com bacon') || name.includes('batata e bacon')) {
-                const qty = Number(item.estoqueAtual) || 0;
-                const newUnit = 17.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/stock`, d.id), {
-                  produto: item.produto || 'Sopa de Batata com Bacon',
-                  estoqueAtual: qty,
-                  custoUnitario: newUnit,
-                  valorTotal: newTotal
-                });
-              } else if (name.includes('caldo verde')) {
-                const qty = Number(item.estoqueAtual) || 0;
-                const newUnit = 17.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/stock`, d.id), {
-                  produto: item.produto || 'Caldo verde',
-                  estoqueAtual: qty,
-                  custoUnitario: newUnit,
-                  valorTotal: newTotal
-                });
-              } else if (name.includes('mandioquinha')) {
-                const qty = Number(item.estoqueAtual) || 0;
-                const newUnit = 15.00;
-                const newTotal = Number((newUnit * qty).toFixed(2));
-                await updateDoc(doc(db, `${dataPath}/stock`, d.id), {
-                  produto: item.produto || 'Caldo de Mandioquinha',
-                  estoqueAtual: qty,
-                  custoUnitario: newUnit,
-                  valorTotal: newTotal
-                });
-              }
-            } catch (singleItemErr) {
-              console.warn(`Alerta ao corrigir stock individual ${d.id}:`, singleItemErr);
-            }
-          }
-        } catch (catErr) {
-          console.warn('Coleção branch de stock pulada devido a restrições de leitura:', catErr);
-        }
-
-        sessionStorage.setItem('stock_corrections_version_7', 'true');
-        console.log('--- COMPLETED STOCK CORRECTIONS PART SUCCESSFULLY ---');
-
-        // 4. Import user's custom CSV data automatically!
-        const userImportFlag = sessionStorage.getItem('user_csv_import_version_7');
-        if (userImportFlag !== 'true') {
-          try {
-            console.log('--- STARTING AUTOMATIC USER CUSTOM CSV ROWS IMPORT ---');
-            const customCSVItems = [
-              { data: "07/04/2026", mes: "04/2026", fornecedor: "AMBEV", produto: "Refrigerante 350ml", quantidade: 48, total: 144.48, custoUnitario: 3.01 },
-              { data: "05/05/2026", mes: "05/2026", fornecedor: "AMBEV", produto: "Refrigerante 350ml", quantidade: 48, total: 139.68, custoUnitario: 2.91 },
-              { data: "28/02/2026", mes: "02/2026", fornecedor: "AMBEV", produto: "Agua sem gas", quantidade: 120, total: 203.10, custoUnitario: 1.6925 },
-              { data: "28/02/2026", mes: "02/2026", fornecedor: "AMBEV", produto: "Agua com gas", quantidade: 36, total: 67.05, custoUnitario: 1.8625 },
-              { data: "28/02/2026", mes: "02/2026", fornecedor: "AMBEV", produto: "Refrigerante 350ml", quantidade: 24, total: 71.04, custoUnitario: 2.96 },
-              { data: "17/03/2026", mes: "03/2026", fornecedor: "AMBEV", produto: "Agua sem gas", quantidade: 180, total: 304.65, custoUnitario: 1.6925 },
-              { data: "17/03/2026", mes: "03/2026", fornecedor: "AMBEV", produto: "Refrigerante 350ml", quantidade: 24, total: 60.33, custoUnitario: 2.51375 },
-              { data: "13/03/2026", mes: "03/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 24, total: 41.40, custoUnitario: 1.725 },
-              { data: "13/03/2026", mes: "03/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 30, total: 107.40, custoUnitario: 3.58 },
-              { data: "13/03/2026", mes: "03/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 24, total: 50.16, custoUnitario: 2.09 },
-              { data: "20/03/2026", mes: "03/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 120, total: 196.80, custoUnitario: 1.64 },
-              { data: "07/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 120, total: 175.20, custoUnitario: 1.46 },
-              { data: "07/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 24, total: 50.16, custoUnitario: 2.09 },
-              { data: "07/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 48, total: 78.72, custoUnitario: 1.64 },
-              { data: "07/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 24, total: 82.80, custoUnitario: 3.45 },
-              { data: "23/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 84, total: 137.76, custoUnitario: 1.64 },
-              { data: "23/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 144, total: 210.24, custoUnitario: 1.46 },
-              { data: "27/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 60, total: 207.00, custoUnitario: 3.45 },
-              { data: "27/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 36, total: 128.88, custoUnitario: 3.58 },
-              { data: "27/04/2026", mes: "04/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 60, total: 125.39, custoUnitario: 2.08983 },
-              { data: "09/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 108, total: 177.12, custoUnitario: 1.64 },
-              { data: "09/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 180, total: 262.80, custoUnitario: 1.46 },
-              { data: "21/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 36, total: 124.20, custoUnitario: 3.45 },
-              { data: "21/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 60, total: 98.40, custoUnitario: 1.64 },
-              { data: "21/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 60, total: 87.60, custoUnitario: 1.46 },
-              { data: "21/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 24, total: 50.16, custoUnitario: 2.09 },
-              { data: "21/05/2026", mes: "05/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 36, total: 115.99, custoUnitario: 3.22194 },
-              { data: "01/01/2026", mes: "01/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 292, total: 426.32, custoUnitario: 1.46 },
-              { data: "01/01/2026", mes: "01/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 113, total: 185.32, custoUnitario: 1.64 },
-              { data: "01/01/2026", mes: "01/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 49, total: 169.05, custoUnitario: 3.45 },
-              { data: "01/01/2026", mes: "01/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 24, total: 50.16, custoUnitario: 2.09 },
-              { data: "01/01/2026", mes: "01/2026", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 14, total: 50.12, custoUnitario: 3.58 },
-              { data: "01/12/2025", mes: "12/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 494, total: 721.24, custoUnitario: 1.46 },
-              { data: "01/12/2025", mes: "12/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 209, total: 342.76, custoUnitario: 1.64 },
-              { data: "01/12/2025", mes: "12/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 56, total: 193.20, custoUnitario: 3.45 },
-              { data: "01/12/2025", mes: "12/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 47, total: 98.23, custoUnitario: 2.09 },
-              { data: "01/12/2025", mes: "12/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 2, total: 7.16, custoUnitario: 3.58 },
-              { data: "01/11/2025", mes: "11/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 340, total: 496.40, custoUnitario: 1.46 },
-              { data: "01/11/2025", mes: "11/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 117, total: 191.88, custoUnitario: 1.64 },
-              { data: "01/11/2025", mes: "11/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 25, total: 86.25, custoUnitario: 3.45 },
-              { data: "01/11/2025", mes: "11/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 41, total: 85.69, custoUnitario: 2.09 },
-              { data: "01/11/2025", mes: "11/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Suco Lata", quantidade: 6, total: 21.48, custoUnitario: 3.58 },
-              { data: "01/10/2025", mes: "10/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua sem gas", quantidade: 152, total: 148.92, custoUnitario: 0.97973 },
-              { data: "01/10/2025", mes: "10/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Agua com gas", quantidade: 91, total: 67.24, custoUnitario: 0.7389 },
-              { data: "01/10/2025", mes: "10/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 350ml", quantidade: 40, total: 31.05, custoUnitario: 0.77625 },
-              { data: "01/10/2025", mes: "10/2025", fornecedor: "FEMSA (Coca-Cola)", produto: "Refrigerante 220ml", quantidade: 60, total: 20.90, custoUnitario: 0.34833 }
-            ];
-
-            const purBatch = writeBatch(db);
-            const occurrencesMap: Record<string, number> = {};
-
-            customCSVItems.forEach((item: any) => {
-              const key = `${item.data}_${item.fornecedor}_${item.produto}_${item.quantidade}_${item.total}`.toLowerCase().trim();
-              occurrencesMap[key] = (occurrencesMap[key] || 0) + 1;
-              const seq = occurrencesMap[key];
-              const itemWithSeq = { ...item, seq };
-              const id = generateDeterministicId(itemWithSeq, 'purchases');
-              const docRef = doc(db, `${dataPath}/purchases`, id);
-              purBatch.set(docRef, { ...itemWithSeq, userId: user.uid });
-            });
-
-            await purBatch.commit();
-            console.log(`Automatic imported ${customCSVItems.length} custom CSV rows successfully!`);
-            await recalculateAllStock();
-            sessionStorage.setItem('user_csv_import_version_7', 'true');
-          } catch (err) {
-            console.error("Failed to automatically import user custom CSV rows:", err);
-          }
-        }
-      } catch (err) {
-        console.error('Failed to correct stock and purchases data:', err);
-      }
-    };
-
-    applyStockCorrections();
-  }, [dataPath, user]);
-
-  // Clean Reset & Auto-Import of official CSV and Bank Statement files (version 14)
-  useEffect(() => {
-    if (!dataPath || !user) return;
-    const resetKey = 'clean_db_reset_version_v14';
-    if (sessionStorage.getItem(resetKey) === 'true') return;
-
-    const performCleanResetAndImport = async () => {
-      try {
-        console.log('--- STARTING CLEAN DATABASE RESET AND OFFICIAL FILES IMPORT ---');
-        const quotaExhausted = localStorage.getItem('firestore_quota_exceeded') === 'true';
-
-        // 2. Clear and re-import financialRecords from Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv
-        try {
-          if (!quotaExhausted) {
-            const finSnap = await getDocs(collection(db, `${dataPath}/financialRecords`));
-            if (!finSnap.empty) {
-              for (let i = 0; i < finSnap.docs.length; i += 500) {
-                const chunk = finSnap.docs.slice(i, i + 500);
-                const batch = writeBatch(db);
-                chunk.forEach(d => batch.delete(d.ref));
-                await batch.commit();
-              }
-            }
-          }
-
-          const resFin = await fetch('/assets/aistudio/Planilha_Custos_Pessoais_-_Novembro_26_0d8fd5c4.csv');
-          if (resFin.ok) {
-            const textFin = await resFin.text();
-            Papa.parse(textFin, {
-              header: true,
-              skipEmptyLines: true,
-              complete: async (results) => {
-                if (results.data && results.data.length > 0) {
-                  const occurrences: Record<string, number> = {};
-                  const parsedItems = (results.data as any[]).map(row => {
-                    const rawMes = row['Mês'] || row['Mes'] || '';
-                    const rawValor = row['Valor'] || '';
-                    const tipo = row['Tipo'] || 'Custo';
-                    const classificacao = row['Classificação'] || row['Classificacao'] || 'Geral';
-                    const detalhes = row['Detalhes'] || '';
-                    const observacoes = row['Observações'] || row['Observacoes'] || '';
-                    
-                    const valorNum = parseCSVAmount(rawValor);
-                    const normalizedMes = normalizeMonth(rawMes);
-
-                    if (!normalizedMes || valorNum === 0) return null;
-
-                    return {
-                      id: 'fin_' + Math.random().toString(36).substring(2, 9),
-                      mes: normalizedMes,
-                      valor: valorNum,
-                      tipo: tipo.toLowerCase().includes('rec') ? 'Receita' : 'Despesa',
-                      classificacao,
-                      detalhes,
-                      observacoes
-                    };
-                  }).filter(Boolean).map((item: any) => {
-                    const key = `${item.mes}_${item.tipo}_${item.classificacao}_${item.detalhes}_${item.valor}`.toLowerCase().trim();
-                    occurrences[key] = (occurrences[key] || 0) + 1;
-                    return { ...item, seq: occurrences[key] };
-                  });
-
-                  if (parsedItems.length > 0) {
-                    setFinancialData(parsedItems);
-                    try {
-                      localStorage.setItem(`app_cache_${dataPath}/financialRecords`, JSON.stringify(parsedItems));
-                    } catch {}
-
-                    if (!quotaExhausted) {
-                      try {
-                        for (let i = 0; i < parsedItems.length; i += 400) {
-                          const chunk = parsedItems.slice(i, i + 400);
-                          const batch = writeBatch(db);
-                          chunk.forEach((item) => {
-                            const id = generateDeterministicId(item, 'financialRecords');
-                            const docRef = doc(db, `${dataPath}/financialRecords`, id);
-                            batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
-                          });
-                          await batch.commit();
-                        }
-                      } catch (err: any) {
-                        if (err?.message?.includes('Quota') || err?.message?.includes('resource-exhausted')) {
-                          localStorage.setItem('firestore_quota_exceeded', 'true');
-                          localStorage.setItem('firestore_quota_date', new Date().toDateString());
-                        }
-                      }
-                    }
-                    console.log(`Imported ${parsedItems.length} financial records successfully.`);
-                  }
-                }
-              }
-            });
-          }
-        } catch (e) {
-          console.error('Error resetting financialRecords:', e);
-        }
-
-        // 3. Clear and re-import bankTransactions from all months (May, July, August, November)
-        try {
-          if (!quotaExhausted) {
-            const bankSnap = await getDocs(collection(db, `${dataPath}/bankTransactions`));
-            if (!bankSnap.empty) {
-              for (let i = 0; i < bankSnap.docs.length; i += 500) {
-                const chunk = bankSnap.docs.slice(i, i + 500);
-                const batch = writeBatch(db);
-                chunk.forEach(d => batch.delete(d.ref));
-                await batch.commit();
-              }
-            }
-          }
-
-          const allParsedBankItems: any[] = [];
-          const occurrences: Record<string, number> = {};
-
-          const addBankItem = (rawData: string, descricao: string, rawValor: any) => {
-            const data = normalizeDayDate(rawData);
-            const valorNum = parseCSVAmount(String(rawValor));
-            if (!data || valorNum === 0) return;
-            const lower = descricao.toLowerCase();
-            if (lower.includes('saldo') || lower.includes('disponível') || lower.includes('disponivel') || lower.includes('anterior')) return;
-            
-            const item = {
-              id: 'bank_' + Math.random().toString(36).substring(2, 9),
-              data,
-              descricao: descricao.trim(),
-              categoria: 'Outros',
-              valor: Math.abs(valorNum),
-              tipo: valorNum >= 0 ? 'Entrada' : 'Saída'
-            };
-            const key = `${item.data}_${item.descricao}_${item.valor}_${item.tipo}`.toLowerCase().trim();
-            occurrences[key] = (occurrences[key] || 0) + 1;
-            allParsedBankItems.push({ ...item, seq: occurrences[key] });
-          };
-
-          // 1. May 2026
-          try {
-            const resMay = await fetch('/assets/aistudio/extrato_may_2026.csv');
-            if (resMay.ok) {
-              const textMay = await resMay.text();
-              Papa.parse(textMay, {
-                header: true,
-                skipEmptyLines: true,
-                complete: (results) => {
-                  (results.data as any[]).forEach(row => {
-                    addBankItem(row.Data || row.data || '', row['Razão social'] || row.descricao || row.Descricao || '', row.Valor || row.valor || '0');
-                  });
-                }
-              });
-            }
-          } catch (e) { console.warn('May bank error:', e); }
-
-          // 2. July 2026
-          try {
-            const resJuly = await fetch('/assets/aistudio/extrato_july_2026.txt');
-            if (resJuly.ok) {
-              const textJuly = await resJuly.text();
-              const parts = textJuly.split(';').map(p => p.trim());
-              for (let i = 0; i < parts.length - 2; i += 3) {
-                if (/^\d{2}\/\d{2}\/\d{4}$/.test(parts[i])) {
-                  addBankItem(parts[i], parts[i+1], parts[i+2]);
-                }
-              }
-            }
-          } catch (e) { console.warn('July bank error:', e); }
-
-          // 3. August 2026
-          try {
-            const resAug = await fetch('/assets/aistudio/extrato_august_2026.txt');
-            if (resAug.ok) {
-              const textAug = await resAug.text();
-              const parts = textAug.split(';').map(p => p.trim());
-              for (let i = 0; i < parts.length - 2; i += 3) {
-                if (/^\d{2}\/\d{2}\/\d{4}$/.test(parts[i])) {
-                  addBankItem(parts[i], parts[i+1], parts[i+2]);
-                }
-              }
-            }
-          } catch (e) { console.warn('August bank error:', e); }
-
-          // 4. November 2026
-          try {
-            const resNov = await fetch('/assets/aistudio/extrato_bancario_18406d12.csv');
-            if (resNov.ok) {
-              const textNov = await resNov.text();
-              Papa.parse(textNov, {
-                header: true,
-                skipEmptyLines: true,
-                complete: (results) => {
-                  (results.data as any[]).forEach(row => {
-                    addBankItem(row.data || row.Data || '', row.descricao || row.Descricao || '', row.valor || row.Valor || '0');
-                  });
-                }
-              });
-            }
-          } catch (e) { console.warn('November bank error:', e); }
-
-          if (allParsedBankItems.length > 0) {
-            setBankData(allParsedBankItems);
-            try {
-              localStorage.setItem(`app_cache_${dataPath}/bankTransactions`, JSON.stringify(allParsedBankItems));
-            } catch {}
-
-            if (!quotaExhausted) {
-              try {
-                for (let i = 0; i < allParsedBankItems.length; i += 400) {
-                  const chunk = allParsedBankItems.slice(i, i + 400);
-                  const batch = writeBatch(db);
-                  chunk.forEach((item) => {
-                    const id = generateDeterministicId(item, 'bankTransactions');
-                    const docRef = doc(db, `${dataPath}/bankTransactions`, id);
-                    batch.set(docRef, { ...item, userId: user.uid }, { merge: true });
-                  });
-                  await batch.commit();
-                }
-              } catch (err: any) {
-                if (err?.message?.includes('Quota') || err?.message?.includes('resource-exhausted')) {
-                  localStorage.setItem('firestore_quota_exceeded', 'true');
-                  localStorage.setItem('firestore_quota_date', new Date().toDateString());
-                }
-              }
-            }
-            console.log(`Imported ${allParsedBankItems.length} multi-month bank transactions successfully.`);
-          }
-        } catch (e) {
-          console.error('Error resetting bankTransactions across months:', e);
-        }
-
-        sessionStorage.setItem(resetKey, 'true');
-        console.log('--- CLEAN RESET AND IMPORT COMPLETED SUCCESSFULLY ---');
-      } catch (err) {
-        console.error('Error during clean database reset and import:', err);
-      }
-    };
-
-    performCleanResetAndImport();
-  }, [dataPath, user]);
-
-  // Expurgo automático dos registros de auditoria de logs (mantendo sempre os últimos 10 dias)
-  // Roda automaticamente em segundo plano na conexão do sistema, idêntico à sincronização de estoque
-  useEffect(() => {
-    if (!user) return;
-
-    const runAutoPurgeLogs = async () => {
-      try {
-        const todayStr = new Date().toISOString().split('T')[0];
-        const lastPurgeKey = `last_log_autopurge_${todayStr}`;
-        if (sessionStorage.getItem(lastPurgeKey) === 'true') return;
-
-        const { autoPurgeOldLogs } = await import('./lib/logs');
-        const res = await autoPurgeOldLogs(10);
-        sessionStorage.setItem(lastPurgeKey, 'true');
-        if (res.deleted > 0) {
-          console.log(`[App] Expurgo automático de logs executado: ${res.deleted} logs antigos foram removidos com sucesso mantendo os últimos 10 dias.`);
-        }
-      } catch (err) {
-        console.warn('[App] Alerta não-bloqueante no expurgo automático de logs:', err);
-      }
-    };
-
-    runAutoPurgeLogs();
-  }, [user]);
+    void runAdminMaintenance();
+  }, [isAuthorized, user?.uid, dataPath]);
 
   const generateDeterministicId = (item: any, type: string) => {
     const sanitize = (val: any) => String(val || '').toLowerCase().trim().replace(/[^a-z0-9_-]/g, '_').substring(0, 50);
@@ -1742,274 +1345,6 @@ export default function App() {
     }
   };
 
-  const handleAlfaLabsValidate = async () => {
-    setAlfaValidating(true);
-    setAlfaValidationError(null);
-    setAlfaValidationResult(null);
-
-    // Save configuration persistently
-    localStorage.setItem('alfa_token', alfaToken);
-    localStorage.setItem('alfa_filial_id', alfaFilialId);
-
-    try {
-      const response = await fetch('/api/alfalabs/validate', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          token: alfaToken,
-          filialId: Number(alfaFilialId)
-        }),
-      });
-
-      const res = await response.json();
-      if (res.success) {
-        setAlfaValidationResult(res);
-      } else {
-        setAlfaValidationError(res.error || 'Erro na validação das credenciais.');
-      }
-    } catch (err: any) {
-      console.error('Error validating credentials:', err);
-      setAlfaValidationError(err.message || 'Falha de conexão com o servidor de validação.');
-    } finally {
-      setAlfaValidating(false);
-    }
-  };
-
-  const resolveProductOrigem = (nome: string, categoria: string, currentOrigem?: string) => {
-    const cleanOrigem = String(currentOrigem || '').toLowerCase().trim();
-    const allowed = ["mr. cheney", "mr cheney", "origens", "bebidas", "porção", "porçao"];
-    if (cleanOrigem && allowed.includes(cleanOrigem)) {
-      if (cleanOrigem.includes('cheney')) return 'Mr. Cheney';
-      if (cleanOrigem.includes('origens')) return 'Origens';
-      if (cleanOrigem.includes('bebida')) return 'Bebidas';
-      if (cleanOrigem.includes('porç') || cleanOrigem.includes('porc')) return 'Porção';
-    }
-
-    const cleanName = String(nome || '').toLowerCase();
-    const cleanCat = String(categoria || '').toLowerCase();
-    
-    if (cleanName.includes("cookie") || cleanName.includes("cheney") || cleanCat.includes("cheney") || cleanName.includes("torta") || cleanName.includes("bottega")) {
-      return "Mr. Cheney";
-    } else if (cleanName.includes("suco") || cleanName.includes("refrigerante") || cleanName.includes("agua") || cleanName.includes("água") || cleanName.includes("refri") || cleanName.includes("café") || cleanName.includes("cafe") || cleanName.includes("chá") || cleanName.includes("cha") || cleanCat.includes("bebida") || cleanCat.includes("café") || cleanCat.includes("cafe")) {
-      return "Bebidas";
-    } else if (cleanName.includes("porção") || cleanName.includes("porçao") || cleanName.includes("fritas") || cleanName.includes("batata") || cleanName.includes("bacon") || cleanCat.includes("porção") || cleanCat.includes("porco") || cleanCat.includes("salgad")) {
-      return "Porção";
-    } else {
-      return "Origens";
-    }
-  };
-
-  const handleAlfaLabsSync = async (simulate: boolean) => {
-    setAlfaSyncing(true);
-    setAlfaError(null);
-    setAlfaResult(null);
-
-    // Save configuration persistently
-    localStorage.setItem('alfa_token', alfaToken);
-    localStorage.setItem('alfa_filial_id', alfaFilialId);
-
-    try {
-      const response = await fetch('/api/alfalabs/sync', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          token: alfaToken,
-          filialId: Number(alfaFilialId),
-          date: alfaDate,
-          simulate
-        }),
-      });
-
-      const res = await response.json();
-      if (res.success) {
-        if (res.sales && Array.isArray(res.sales)) {
-          const productOriginMap: Record<string, string> = {};
-          const allowedOriginsClean = ["mr. cheney", "mr cheney", "origens", "bebidas", "porção", "porçao"];
-          
-          salesData.forEach((s: any) => {
-            const pName = (s.nome || s.produto || "").toLowerCase().trim();
-            const pOrigem = s.origem;
-            if (pName && pOrigem) {
-              const lowerOrigem = String(pOrigem).toLowerCase().trim();
-              if (allowedOriginsClean.includes(lowerOrigem)) {
-                productOriginMap[pName] = pOrigem;
-              }
-            }
-          });
-
-          res.sales = res.sales.map((sale: any) => {
-            const saleNameClean = (sale.nome || "").toLowerCase().trim();
-            
-            let foundOrigem = productOriginMap[saleNameClean];
-            if (!foundOrigem) {
-              const matchedKey = Object.keys(productOriginMap).find(
-                key => key.includes(saleNameClean) || saleNameClean.includes(key)
-              );
-              if (matchedKey) {
-                foundOrigem = productOriginMap[matchedKey];
-              }
-            }
-
-            const resolved = resolveProductOrigem(sale.nome, sale.categoria, foundOrigem);
-
-            return {
-              ...sale,
-              origem: resolved,
-              tipoEntrega: sale.tipoEntrega || 'Balcão'
-            };
-          });
-        }
-
-        setAlfaResult(res);
-        await logAction(
-          'Upload CSV',
-          'Sincronização PDV',
-          `Sincronizou vendas para ${alfaDate} via Alfa Labs API (${simulate ? 'Simulação' : 'Real'})`,
-          'sales',
-          'single',
-          { date: alfaDate, ordersCount: res.ordersCount, itemsCount: res.itemsCount }
-        );
-      } else {
-        setAlfaError(res.error || 'Erro desconhecido na sincronização.');
-      }
-    } catch (err: any) {
-      console.error('Error syncing Alfa Labs API:', err);
-      setAlfaError(err.message || 'Falha de comunicação com o servidor.');
-    } finally {
-      setAlfaSyncing(false);
-    }
-  };
-
-  const handleAlfaLabsSaveToDB = async () => {
-    if (!alfaResult || !alfaResult.sales || alfaResult.sales.length === 0) return;
-    setAlfaSaving(true);
-    try {
-      // Map and save to DB
-      const mapped = alfaResult.sales.map((item: any) => ({
-        mes: item.mes,
-        data: item.data,
-        nome: item.nome,
-        quantidade: item.quantidade,
-        vendas: item.vendas,
-        categoria: item.categoria || 'Geral',
-        seq: item.seq,
-        origem: resolveProductOrigem(item.nome, item.categoria, item.origem),
-        tipoEntrega: item.tipoEntrega || 'Balcão'
-      }));
-      await saveBatch('sales', mapped);
-      alert(`Sucesso! ${mapped.length} registros de vendas foram importados com sucesso para o banco de dados e as receitas já foram abatidas do estoque!`);
-    } catch (err: any) {
-      alert(`Erro ao salvar no banco de dados: ${err.message}`);
-    } finally {
-      setAlfaSaving(false);
-    }
-  };
-
-  const handleAlfaLabsDownloadCSV = () => {
-    if (!alfaResult || !alfaResult.sales) return;
-    
-    let csvLines = ["Mês,Data,Nome,Quantidade,Vendas,Categoria,Origem"];
-    alfaResult.sales.forEach((s: any) => {
-      const escNome = s.nome.includes(",") ? `"${s.nome}"` : s.nome;
-      const escCat = s.categoria.includes(",") ? `"${s.categoria}"` : s.categoria;
-      const escOrigem = (s.origem || 'Balcão').includes(",") ? `"${s.origem || 'Balcão'}"` : (s.origem || 'Balcão');
-      csvLines.push(`${s.mes},${s.data},${escNome},${s.quantidade},${s.vendas},${escCat},${escOrigem}`);
-    });
-
-    const csvContent = csvLines.join('\n');
-    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.setAttribute('download', `vendas_realizadas_${alfaDate}.csv`);
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-  };
-
-  const alfaSummary = useMemo(() => {
-    if (!alfaResult || !alfaResult.sales) return null;
-    
-    const pagamentos: Record<string, number> = {};
-    let totalVendas = 0;
-    let ifoodTotal = 0;
-    let outrosTotal = 0;
-
-    if (alfaResult.pagamentos && Object.keys(alfaResult.pagamentos).length > 0) {
-      Object.assign(pagamentos, alfaResult.pagamentos);
-      
-      Object.entries(pagamentos).forEach(([key, val]) => {
-        const lowerKey = key.toLowerCase();
-        if (lowerKey === 'ifood' || lowerKey.includes('ifood') || lowerKey.includes('cupom ifood') || lowerKey.includes('integrador')) {
-          ifoodTotal += Number(val || 0);
-        } else {
-          outrosTotal += Number(val || 0);
-        }
-      });
-      totalVendas = ifoodTotal + outrosTotal;
-    } else {
-      // Emergency absolute fallback
-      alfaResult.sales.forEach((s: any) => {
-        const pgto = s.formaPagamento || 'Outro';
-        pagamentos[pgto] = (pagamentos[pgto] || 0) + (s.vendas || 0);
-      });
-      totalVendas = alfaResult.sales.reduce((sum: number, s: any) => sum + (s.vendas || 0), 0);
-
-      Object.entries(pagamentos).forEach(([key, val]) => {
-        const lowerKey = key.toLowerCase();
-        if (lowerKey === 'ifood' || lowerKey.includes('ifood') || lowerKey.includes('cupom ifood') || lowerKey.includes('integrador')) {
-          ifoodTotal += val;
-        } else {
-          outrosTotal += val;
-        }
-      });
-    }
-
-    if (alfaResult.reportTotalVendas && Number(alfaResult.reportTotalVendas) > 0) {
-      totalVendas = Number(alfaResult.reportTotalVendas);
-      const sumOfPayments = ifoodTotal + outrosTotal;
-      if (sumOfPayments > 0) {
-        const ratio = totalVendas / sumOfPayments;
-        ifoodTotal = Number((ifoodTotal * ratio).toFixed(2));
-        outrosTotal = Number((outrosTotal * ratio).toFixed(2));
-        
-        // Scale individual items in pagamentos map too
-        Object.keys(pagamentos).forEach(k => {
-          pagamentos[k] = Number((pagamentos[k] * ratio).toFixed(2));
-        });
-      } else {
-        outrosTotal = totalVendas;
-      }
-    }
-
-    const totalItens = alfaResult.sales.reduce((sum: number, s: any) => sum + (s.quantidade || 0), 0);
-    const countPedidos = alfaResult.ordersCount || 0;
-      
-    const categorias: Record<string, number> = {};
-    if (alfaResult.categorias && Object.keys(alfaResult.categorias).length > 0) {
-      Object.assign(categorias, alfaResult.categorias);
-    } else {
-      alfaResult.sales.forEach((s: any) => {
-        const cat = s.categoria || 'Geral';
-        categorias[cat] = (categorias[cat] || 0) + (s.vendas || 0);
-      });
-    }
-
-    return {
-      totalVendas,
-      totalItens,
-      countPedidos,
-      ifoodTotal,
-      outrosTotal,
-      pagamentos,
-      categorias
-    };
-  }, [alfaResult]);
-
   const clearCollection = async (collName: string, displayName: string) => {
     if (!dataPath) {
       console.warn('Limpeza cancelada: caminho de dados ausente.', { dataPath });
@@ -2180,6 +1515,22 @@ export default function App() {
   }, [staffPaymentsData, selectedMonths]);
 
   const stats: MonthlyClosing = useMemo(() => {
+    if (isAttendant) {
+      return {
+        vendasBrutas: 0,
+        receitaLiquida: 0,
+        descontos: 0,
+        cmv: 0,
+        gastosFixos: 0,
+        gastosVariaveis: 0,
+        lucroBruto: 0,
+        lucroLiquido: 0,
+        margemContribuicao: 0,
+        custoOcupacao: 0,
+        custoPessoal: 0,
+        totalStaffPayments: 0
+      };
+    }
     const vendasBrutas = filteredSales.reduce((sum, s) => sum + (Number(s.vendas) || 0), 0);
     const receitaLiquida = filteredFinancial
       .filter(f => f.tipo === 'Receita')
@@ -2277,9 +1628,10 @@ export default function App() {
       custoPessoal,
       totalStaffPayments
     };
-  }, [filteredSales, filteredFinancial, filteredStaffPayments, selectedMonths]);
+  }, [isAttendant, filteredSales, filteredFinancial, filteredStaffPayments, selectedMonths]);
 
   const evolutionData = useMemo(() => {
+    if (isAttendant) return [];
     const sorted = sortMonths(selectedMonths);
     const normalizeStr = (str: string) => {
       if (!str) return '';
@@ -2376,7 +1728,7 @@ export default function App() {
         totalStaffPayments
       };
     });
-  }, [salesData, financialData, staffPaymentsData, selectedMonths]);
+  }, [isAttendant, salesData, financialData, staffPaymentsData, selectedMonths]);
 
   const hasAnyData = salesData.length > 0 || financialData.length > 0 || bankData.length > 0 || purchasesData.length > 0;
 
@@ -2872,6 +2224,12 @@ export default function App() {
           )}
         </header>
 
+        <Suspense fallback={
+          <div className="flex flex-col items-center justify-center p-16 bg-white rounded-3xl border border-slate-100">
+            <div className="w-8 h-8 border-4 border-blue-600 border-t-transparent rounded-full animate-spin mb-3" />
+            <p className="text-xs font-bold text-slate-400 uppercase tracking-widest">Carregando módulo...</p>
+          </div>
+        }>
         <AnimatePresence mode="wait">
           {activeTab === 'dashboard' ? (
             <motion.div
@@ -3023,7 +2381,6 @@ export default function App() {
               transition={{ duration: 0.3 }}
               className="grid grid-cols-1 md:grid-cols-2 gap-8"
             >
-              <PosApiSyncCard />
               <CSVUpload 
                 title="Vendas Realizadas" 
                 onDataLoaded={async (data, mode) => {
@@ -3411,6 +2768,7 @@ export default function App() {
             </div>
           )}
         </AnimatePresence>
+        </Suspense>
       </main>
 
       {/* Modal de confirmação e progresso do Backup */}

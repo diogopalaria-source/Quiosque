@@ -4,7 +4,6 @@ import fs from "fs";
 import { createServer as createViteServer } from "vite";
 import { GoogleGenAI, Type } from "@google/genai";
 import dotenv from "dotenv";
-import cron from "node-cron";
 import { initializeApp, getApps } from "firebase/app";
 import { getFirestore, doc, getDoc, setDoc, collection, serverTimestamp, Firestore } from "firebase/firestore";
 
@@ -291,24 +290,7 @@ async function syncDailyGoalToFirestore(options: {
   }
 }
 
-// Schedule cron job to run daily at 06:00 AM Brasília Time (America/Sao_Paulo)
-cron.schedule(
-  "0 6 * * *",
-  async () => {
-    console.log("[Cron 06:00 AM BRT] Executando sincronização automática diária de metas (Alfalabs API)...");
-    try {
-      const targetDate = getSaoPauloYesterdayDateStr();
-      await syncDailyGoalToFirestore({
-        targetDate,
-        forceOverwrite: false,
-        triggerSource: "Robô 06:00 AM"
-      });
-    } catch (err) {
-      console.error("[Cron 06:00 AM BRT] Erro ao executar sincronização automática:", err);
-    }
-  },
-  { timezone: "America/Sao_Paulo" }
-);
+// Sincronização automática com Alfalabs desativada temporariamente a pedido do administrador.
 
 // Increase payload size limit to digest base64 documents safely
 app.use(express.json({ limit: "50mb" }));
@@ -954,24 +936,6 @@ async function startServer() {
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on http://localhost:${PORT}`);
-
-    // Catch-up automático caso o servidor tenha acordado depois das 06:00 BRT
-    setTimeout(async () => {
-      try {
-        const brNow = getSaoPauloDateParts();
-        if (brNow.hour >= 6) {
-          const targetDate = getSaoPauloYesterdayDateStr();
-          console.log(`[Startup Catch-up] Verificando meta diária de ontem (${targetDate}) às ${brNow.hour}:${String(brNow.minute).padStart(2, "0")} BRT...`);
-          await syncDailyGoalToFirestore({
-            targetDate,
-            forceOverwrite: false,
-            triggerSource: "Robô 06:00 AM (Catch-up Inicialização)"
-          });
-        }
-      } catch (err) {
-        console.warn("[Startup Catch-up] Falha ao verificar/sincronizar meta diária na inicialização:", err);
-      }
-    }, 4000);
   });
 }
 
